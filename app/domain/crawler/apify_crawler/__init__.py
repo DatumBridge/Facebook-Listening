@@ -1,3 +1,3 @@
-from .facebook import FacebookApifyCrawler
+from .facebook import facebook_crawler, FacebookApifyCrawler
 
 __all__ = ["FacebookApifyCrawler"]

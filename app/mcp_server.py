@@ -1,0 +1,603 @@
+"""
+Social Listening MCP Server
+
+Exposes crawler and storage tools via Model Context Protocol (MCP).
+Uses fastmcp for easy MCP server implementation.
+
+Usage:
+    # Run as standalone server (stdio mode for Claude Desktop):
+    python mcp_server.py
+    
+    # Or with uvicorn for HTTP/SSE mode:
+    uvicorn app.mcp_server:http_app --host 0.0.0.0 --port 8000
+"""
+
+import os
+import sys
+from typing import Optional, List
+from datetime import datetime
+from loguru import logger
+
+# Add app to path for imports
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from fastmcp import FastMCP
+from pydantic import Field
+
+from schemas.mcp_models import (
+    FacebookPost,
+    FacebookComment,
+    AnalyzedPost,
+    Reactions,
+    PostAnalysis,
+    ProfileCrawlResponse,
+    CommentsResponse,
+    SearchResponse,
+    SearchResult,
+    SavePostsResponse,
+    GetPostsResponse,
+    StoredPost,
+)
+from domain.crawler.apify_crawler.facebook import FacebookApifyCrawler
+from domain.processor.llm_processor import llm_processor
+from core.database import get_database
+
+
+# Initialize MCP Server
+mcp = FastMCP(
+    name="social-listening",
+    instructions="""
+    Social Listening MCP Server provides tools for:
+    - Crawling Facebook profiles, pages, groups, and posts
+    - Searching Facebook for posts by keywords
+    - Analyzing post sentiment, topics, and intent using LLM
+    - Storing and retrieving analyzed posts from database
+    
+    Use these tools to monitor social media mentions, analyze sentiment,
+    and track brand perception across Facebook.
+    """,
+)
+
+
+# ============== Helper Functions ==============
+
+def _dict_to_post(item: dict) -> FacebookPost:
+    """Convert raw dict to FacebookPost model"""
+    reactions_data = item.get("reactions", {})
+    return FacebookPost(
+        post_id=item.get("post_id", ""),
+        page_url=item.get("page_url", ""),
+        post_url=item.get("post_url", ""),
+        page_name=item.get("page_name", ""),
+        content=item.get("content", ""),
+        time=item.get("time", ""),
+        timestamp=item.get("timestamp"),
+        reactions=Reactions(**reactions_data) if reactions_data else Reactions(),
+        comments_count=item.get("comments_count", 0),
+        shares_count=item.get("shares_count", 0),
+        media=item.get("media", []),
+        link=item.get("link"),
+    )
+
+
+def _dict_to_comment(item: dict) -> FacebookComment:
+    """Convert raw dict to FacebookComment model"""
+    return FacebookComment(
+        comment_id=item.get("comment_id", ""),
+        comment_url=item.get("comment_url", ""),
+        post_url=item.get("post_url", ""),
+        content=item.get("content", ""),
+        author=item.get("author", ""),
+        author_url=item.get("author_url"),
+        author_id=item.get("author_id"),
+        date=item.get("date", ""),
+        likes_count=item.get("likes_count", 0),
+        replies_count=item.get("replies_count", 0),
+        threading_depth=item.get("threading_depth", 0),
+        reply_to_comment_id=item.get("reply_to_comment_id"),
+    )
+
+
+def _prepare_analysis_data(post: FacebookPost, comments: List[FacebookComment]) -> dict:
+    """Prepare post data for LLM analysis"""
+    comment_texts = [c.content for c in comments[:100] if c.content]
+    
+    return {
+        "post_content": post.content,
+        "page_name": post.page_name,
+        "post_url": post.post_url,
+        "time": post.time,
+        "reactions": post.reactions.model_dump(),
+        "comments_count": post.comments_count,
+        "shares_count": post.shares_count,
+        "comments": comment_texts,
+    }
+
+
+# ============== Crawler Tools ==============
+
+@mcp.tool()
+async def crawl_facebook_profile(
+    url: str = Field(..., description="Facebook profile/page URL (e.g., https://www.facebook.com/VPBank)"),
+    limit: int = Field(default=10, description="Maximum number of posts to retrieve"),
+    only_posts_newer_than: Optional[str] = Field(
+        default=None, 
+        description="Filter posts from this date. Accepts: YYYY-MM-DD, ISO timestamp, or relative (e.g., '7 days', '2 weeks')"
+    ),
+    only_posts_older_than: Optional[str] = Field(
+        default=None,
+        description="Filter posts until this date. Same format as only_posts_newer_than"
+    ),
+) -> ProfileCrawlResponse:
+    """
+    Crawl recent posts from a Facebook profile or page.
+    Returns posts with content, reactions breakdown, comments count, and shares count.
+    """
+    logger.info(f"MCP: Crawling profile {url} (limit={limit})")
+    
+    crawler = FacebookApifyCrawler()
+    try:
+        result = await crawler.crawl_profile(
+            profile_url=url,
+            results_limit=limit,
+            only_posts_newer_than=only_posts_newer_than,
+            only_posts_older_than=only_posts_older_than,
+        )
+        
+        if result and result.get("posts"):
+            posts = [_dict_to_post(p) for p in result["posts"]]
+            return ProfileCrawlResponse(
+                url=url,
+                type="profile",
+                posts_count=len(posts),
+                posts=posts,
+                crawled_at=result.get("crawled_at", datetime.now().isoformat()),
+                source="apify",
+            )
+        
+        return ProfileCrawlResponse(
+            url=url,
+            type="profile",
+            posts_count=0,
+            posts=[],
+            crawled_at=datetime.now().isoformat(),
+            source="apify",
+        )
+    finally:
+        await crawler.close()
+
+
+@mcp.tool()
+async def crawl_facebook_group(
+    url: str = Field(..., description="Facebook group URL"),
+    limit: int = Field(default=50, description="Maximum number of posts to retrieve"),
+    view_option: str = Field(
+        default="CHRONOLOGICAL",
+        description="Sorting order: CHRONOLOGICAL, RECENT_ACTIVITY, or TOP_POSTS"
+    ),
+    only_posts_newer_than: Optional[str] = Field(
+        default=None,
+        description="Filter posts from this date (e.g., '2025-01-01' or '7 days')"
+    ),
+) -> ProfileCrawlResponse:
+    """
+    Crawl posts from a Facebook Group.
+    Returns posts sorted by the specified view option.
+    """
+    logger.info(f"MCP: Crawling group {url} (limit={limit})")
+    
+    crawler = FacebookApifyCrawler()
+    try:
+        result = await crawler.crawl_group(
+            group_url=url,
+            results_limit=limit,
+            view_option=view_option,
+            only_posts_newer_than=only_posts_newer_than,
+        )
+        
+        if result and result.get("posts"):
+            posts = [_dict_to_post(p) for p in result["posts"]]
+            return ProfileCrawlResponse(
+                url=url,
+                type="group",
+                posts_count=len(posts),
+                posts=posts,
+                crawled_at=result.get("crawled_at", datetime.now().isoformat()),
+                source="apify",
+            )
+        
+        return ProfileCrawlResponse(
+            url=url,
+            type="group",
+            posts_count=0,
+            posts=[],
+            crawled_at=datetime.now().isoformat(),
+            source="apify",
+        )
+    finally:
+        await crawler.close()
+
+
+@mcp.tool()
+async def search_facebook(
+    query: str = Field(..., description="Search keyword or phrase"),
+    search_type: str = Field(default="posts", description="Type: 'posts', 'pages', or 'places'"),
+    limit: int = Field(default=20, description="Maximum number of results"),
+    recent_posts: bool = Field(default=True, description="Filter for recent posts only"),
+    location: Optional[str] = Field(default=None, description="Location filter (e.g., 'Hanoi, Vietnam')"),
+    start_date: Optional[str] = Field(default=None, description="Start date filter (YYYY-MM-DD)"),
+    end_date: Optional[str] = Field(default=None, description="End date filter (YYYY-MM-DD)"),
+) -> SearchResponse:
+    """
+    Search Facebook for posts, pages, or places using keywords.
+    Useful for finding mentions of brands, topics, or trending discussions.
+    """
+    logger.info(f"MCP: Searching Facebook for '{query}' (type={search_type})")
+    
+    crawler = FacebookApifyCrawler()
+    try:
+        result = await crawler.search(
+            query=query,
+            search_type=search_type,
+            max_posts=limit,
+            recent_posts=recent_posts,
+            location=location,
+            start_date=start_date,
+            end_date=end_date,
+        )
+        
+        if result and result.get("results"):
+            # Map raw results to SearchResult model
+            search_results = []
+            for item in result["results"]:
+                search_results.append(SearchResult(
+                    post_id=item.get("postId") or item.get("id"),
+                    url=item.get("url", ""),
+                    content=item.get("text") or item.get("message", ""),
+                    author=item.get("pageName") or item.get("user", {}).get("name"),
+                    time=item.get("time"),
+                    reactions_count=item.get("likes", 0),
+                    comments_count=item.get("comments", 0),
+                    shares_count=item.get("shares", 0),
+                ))
+            
+            return SearchResponse(
+                query=query,
+                search_type=search_type,
+                results_count=len(search_results),
+                results=search_results,
+                crawled_at=result.get("crawled_at", datetime.now().isoformat()),
+            )
+        
+        return SearchResponse(
+            query=query,
+            search_type=search_type,
+            results_count=0,
+            results=[],
+            crawled_at=datetime.now().isoformat(),
+        )
+    finally:
+        await crawler.close()
+
+
+@mcp.tool()
+async def crawl_facebook_comments(
+    post_urls: List[str] = Field(..., description="List of Facebook post URLs to crawl comments from"),
+    limit: int = Field(default=50, description="Maximum comments per post"),
+    include_nested_comments: bool = Field(default=False, description="Include reply threads (up to 3 levels)"),
+    view_option: str = Field(
+        default="RANKED_UNFILTERED",
+        description="Sort mode: RANKED_UNFILTERED, RANKED_THREADED, or RECENT_ACTIVITY"
+    ),
+) -> CommentsResponse:
+    """
+    Crawl comments from one or multiple Facebook posts.
+    Returns comments with author info, content, likes, and threading information.
+    """
+    logger.info(f"MCP: Crawling comments from {len(post_urls)} post(s)")
+    
+    crawler = FacebookApifyCrawler()
+    try:
+        result = await crawler.crawl_comments(
+            post_urls=post_urls,
+            results_limit=limit,
+            include_nested_comments=include_nested_comments,
+            view_option=view_option,
+        )
+        
+        if result and result.get("comments"):
+            comments = [_dict_to_comment(c) for c in result["comments"]]
+            return CommentsResponse(
+                post_urls=post_urls,
+                comments_count=len(comments),
+                comments=comments,
+                crawled_at=result.get("crawled_at", datetime.now().isoformat()),
+            )
+        
+        return CommentsResponse(
+            post_urls=post_urls,
+            comments_count=0,
+            comments=[],
+            crawled_at=datetime.now().isoformat(),
+        )
+    finally:
+        await crawler.close()
+
+
+# ============== Analysis Tools ==============
+
+@mcp.tool()
+async def analyze_posts(
+    posts: List[dict] = Field(..., description="List of post dictionaries to analyze"),
+    crawl_comments: bool = Field(default=True, description="Crawl comments for better analysis context"),
+) -> List[AnalyzedPost]:
+    """
+    Analyze posts using LLM to extract sentiment, topics, and intent.
+    
+    Uses reaction data (angry=negative, love/care=positive, like only=neutral)
+    and comment content to improve sentiment accuracy.
+    
+    Input posts should have: post_id, post_url, content, reactions, comments_count
+    """
+    logger.info(f"MCP: Analyzing {len(posts)} posts (crawl_comments={crawl_comments})")
+    
+    analyzed_posts = []
+    crawler = FacebookApifyCrawler() if crawl_comments else None
+    
+    try:
+        for post_data in posts:
+            # Convert to model
+            post = _dict_to_post(post_data)
+            
+            if not post.content:
+                continue
+            
+            # Crawl comments if enabled
+            comments = []
+            if crawl_comments and post.post_url:
+                try:
+                    result = await crawler.crawl_comments(
+                        post_urls=[post.post_url],
+                        results_limit=100,
+                        include_nested_comments=False,
+                        view_option="RANKED_UNFILTERED",
+                    )
+                    if result and result.get("comments"):
+                        comments = [_dict_to_comment(c) for c in result["comments"]]
+                except Exception as e:
+                    logger.warning(f"Failed to crawl comments for {post.post_url}: {e}")
+            
+            # Prepare and analyze
+            analysis_data = _prepare_analysis_data(post, comments)
+            analysis_result = await llm_processor.analyze_post(analysis_data)
+            
+            # Build analyzed post
+            analyzed = AnalyzedPost(
+                **post.model_dump(),
+                analysis=PostAnalysis(**analysis_result.model_dump()) if analysis_result else None,
+                comments_analyzed=len(comments),
+            )
+            analyzed_posts.append(analyzed)
+    finally:
+        if crawler:
+            await crawler.close()
+    
+    return analyzed_posts
+
+
+# ============== Storage Tools ==============
+
+@mcp.tool()
+async def save_posts(
+    posts: List[dict] = Field(..., description="List of analyzed posts to save"),
+) -> SavePostsResponse:
+    """
+    Save analyzed posts to the database.
+    Deduplicates by post_id - existing posts get their analysis updated.
+    """
+    logger.info(f"MCP: Saving {len(posts)} posts to database")
+    
+    try:
+        db = await get_database()
+        collection = db["posts"]
+        
+        saved_count = 0
+        updated_count = 0
+        
+        for post in posts:
+            post_id = post.get("post_id")
+            if not post_id:
+                continue
+            
+            # Check for existing
+            existing = await collection.find_one({"post_id": post_id})
+            
+            if existing:
+                # Update existing
+                await collection.update_one(
+                    {"post_id": post_id},
+                    {"$set": {
+                        "analysis": post.get("analysis"),
+                        "comments_analyzed": post.get("comments_analyzed", 0),
+                        "updated_at": datetime.now().isoformat(),
+                    }}
+                )
+                updated_count += 1
+            else:
+                # Insert new
+                doc = {
+                    "post_id": post_id,
+                    "page_url": post.get("page_url"),
+                    "post_url": post.get("post_url"),
+                    "page_name": post.get("page_name"),
+                    "content": post.get("content"),
+                    "time": post.get("time"),
+                    "timestamp": post.get("timestamp"),
+                    "reactions": post.get("reactions", {}),
+                    "comments_count": post.get("comments_count", 0),
+                    "shares_count": post.get("shares_count", 0),
+                    "analysis": post.get("analysis"),
+                    "comments_analyzed": post.get("comments_analyzed", 0),
+                    "saved_at": datetime.now().isoformat(),
+                }
+                await collection.insert_one(doc)
+                saved_count += 1
+        
+        return SavePostsResponse(
+            success=True,
+            message=f"Saved {saved_count} new posts, updated {updated_count} existing posts",
+            saved_count=saved_count,
+            updated_count=updated_count,
+        )
+        
+    except Exception as e:
+        logger.error(f"Error saving posts: {e}")
+        return SavePostsResponse(
+            success=False,
+            message=f"Error: {str(e)}",
+            saved_count=0,
+            updated_count=0,
+        )
+
+
+@mcp.tool()
+async def get_posts(
+    limit: int = Field(default=10, description="Maximum posts to retrieve"),
+    sentiment: Optional[str] = Field(
+        default=None, 
+        description="Filter by sentiment: 'positive', 'negative', or 'neutral'"
+    ),
+    page_name: Optional[str] = Field(default=None, description="Filter by page/profile name"),
+) -> GetPostsResponse:
+    """
+    Retrieve posts from the database with optional filters.
+    Returns posts sorted by most recently saved.
+    """
+    logger.info(f"MCP: Getting posts (limit={limit}, sentiment={sentiment}, page={page_name})")
+    
+    try:
+        db = await get_database()
+        collection = db["posts"]
+        
+        # Build query
+        query = {}
+        if sentiment:
+            query["analysis.sentiment"] = sentiment
+        if page_name:
+            query["page_name"] = {"$regex": page_name, "$options": "i"}
+        
+        # Execute query
+        cursor = collection.find(query).sort("saved_at", -1).limit(limit)
+        results = await cursor.to_list(length=limit)
+        
+        # Convert to models
+        posts = []
+        for doc in results:
+            doc["_id"] = str(doc["_id"])
+            
+            # Build reactions model
+            reactions_data = doc.get("reactions", {})
+            reactions = Reactions(**reactions_data) if reactions_data else Reactions()
+            
+            # Build analysis model if exists
+            analysis = None
+            if doc.get("analysis"):
+                analysis = PostAnalysis(**doc["analysis"])
+            
+            posts.append(StoredPost(
+                _id=doc["_id"],
+                post_id=doc.get("post_id", ""),
+                page_url=doc.get("page_url", ""),
+                post_url=doc.get("post_url", ""),
+                page_name=doc.get("page_name", ""),
+                content=doc.get("content", ""),
+                time=doc.get("time", ""),
+                timestamp=doc.get("timestamp"),
+                reactions=reactions,
+                comments_count=doc.get("comments_count", 0),
+                shares_count=doc.get("shares_count", 0),
+                media=doc.get("media", []),
+                link=doc.get("link"),
+                analysis=analysis,
+                comments_analyzed=doc.get("comments_analyzed", 0),
+                saved_at=doc.get("saved_at", ""),
+                updated_at=doc.get("updated_at"),
+            ))
+        
+        return GetPostsResponse(
+            posts=posts,
+            total_count=len(posts),
+            query_filter=query if query else None,
+        )
+        
+    except Exception as e:
+        logger.error(f"Error getting posts: {e}")
+        return GetPostsResponse(
+            posts=[],
+            total_count=0,
+            query_filter=None,
+        )
+
+
+@mcp.tool()
+async def get_sentiment_stats() -> dict:
+    """
+    Get aggregated sentiment statistics from stored posts.
+    Returns counts and percentages for each sentiment type.
+    """
+    logger.info("MCP: Getting sentiment statistics")
+    
+    try:
+        db = await get_database()
+        collection = db["posts"]
+        
+        # Aggregate sentiment counts
+        pipeline = [
+            {"$match": {"analysis.sentiment": {"$exists": True}}},
+            {"$group": {
+                "_id": "$analysis.sentiment",
+                "count": {"$sum": 1},
+                "avg_score": {"$avg": "$analysis.sentiment_score"},
+            }},
+        ]
+        
+        cursor = collection.aggregate(pipeline)
+        results = await cursor.to_list(length=10)
+        
+        # Build stats
+        total = sum(r["count"] for r in results)
+        stats = {
+            "total_analyzed": total,
+            "sentiments": {},
+        }
+        
+        for r in results:
+            sentiment = r["_id"]
+            count = r["count"]
+            stats["sentiments"][sentiment] = {
+                "count": count,
+                "percentage": round((count / total * 100) if total > 0 else 0, 2),
+                "avg_score": round(r["avg_score"], 3),
+            }
+        
+        return stats
+        
+    except Exception as e:
+        logger.error(f"Error getting sentiment stats: {e}")
+        return {"error": str(e)}
+
+
+# ============== HTTP App for SSE mode ==============
+
+# Create ASGI app for HTTP/SSE transport
+http_app = mcp.http_app()
+
+
+# ============== Main Entry Point ==============
+
+if __name__ == "__main__":
+    import asyncio
+    
+    # Run in stdio mode for Claude Desktop / direct MCP client
+    logger.info("Starting Social Listening MCP Server (stdio mode)")
+    mcp.run()

@@ -136,6 +136,13 @@ class FacebookApifyService:
                     crawl_comments=kwargs.get("crawl_comments", True),
                     max_comments=kwargs.get("max_comments", 100),
                 )
+            elif crawl_type == "comments":
+                return await crawler.crawl_comments(
+                    post_urls=[url],
+                    limit=kwargs.get("max_comments", 100),
+                    include_nested_comments=kwargs.get("include_nested_comments", False),
+                    view_option=kwargs.get("view_option", "RANKED_UNFILTERED"),
+                )
             return None
         finally:
             await crawler.close()

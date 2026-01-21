@@ -2,6 +2,8 @@ import os
 from motor.motor_asyncio import AsyncIOMotorClient
 from loguru import logger
 from typing import Optional
+from dotenv import load_dotenv
+load_dotenv()
 
 class Database:
     client: Optional[AsyncIOMotorClient] = None

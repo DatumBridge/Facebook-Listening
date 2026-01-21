@@ -30,6 +30,9 @@ class SocialListeningAgent:
         self.llm_factory = aihub_llm_factory
         self.token_manager = token_manager
         
+        # Store conversation history (last 2 Q&A pairs = 4 messages)
+        self.conversation_history: list[BaseMessage] = []
+        
         # Build Graph
         self.graph = self._build_graph()
         
@@ -79,10 +82,17 @@ class SocialListeningAgent:
         logger.debug("Agent thinking...")
         messages = state["messages"]
         
+        # Inject conversation history before current messages for context
+        messages_with_history = []
+        if self.conversation_history:
+            messages_with_history.extend(self.conversation_history)
+            logger.debug(f"Injecting {len(self.conversation_history)} history messages for context")
+        messages_with_history.extend(messages)
+        
         try:
             # Create fresh LLM with current token each time
             llm_with_tools = self._create_llm_with_tools()
-            response = await llm_with_tools.ainvoke(messages)
+            response = await llm_with_tools.ainvoke(messages_with_history)
             return {"messages": [response]}
         except Exception as e:
             error_str = str(e).lower()
@@ -176,10 +186,14 @@ class SocialListeningAgent:
     async def ainvoke(self, query: str):
         """Run the agent asynchronously with a query"""
         logger.info(f"Invoking agent with query: {query}")
-        result = await self.graph.ainvoke(
-            {"messages": [HumanMessage(content=query)]}
-        )
-        # Extract plain text from the response
+        
+        # Create user message
+        user_message = HumanMessage(content=query)
+        
+        # Run the graph (history is injected in _agent_node)
+        result = await self.graph.ainvoke({"messages": [user_message]})
+        
+        # Extract plain text from the final response
         final_message = result["messages"][-1]
         if hasattr(final_message, 'content'):
             content = final_message.content
@@ -191,9 +205,23 @@ class SocialListeningAgent:
                         text_parts.append(item['text'])
                     elif isinstance(item, str):
                         text_parts.append(item)
-                return '\n'.join(text_parts)
-            return str(content)
-        return str(final_message)
+                response_text = '\n'.join(text_parts)
+            else:
+                response_text = str(content)
+        else:
+            response_text = str(final_message)
+        
+        # Update conversation history - keep only user queries and final responses
+        self.conversation_history.append(user_message)
+        self.conversation_history.append(final_message)
+        
+        # Keep only last 2 Q&A pairs (4 messages)
+        if len(self.conversation_history) > 4:
+            self.conversation_history = self.conversation_history[-4:]
+        
+        logger.debug(f"Conversation history updated: {len(self.conversation_history)} messages")
+        
+        return response_text
 
 # Global instance
 social_agent = SocialListeningAgent()
