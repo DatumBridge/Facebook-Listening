@@ -13,6 +13,8 @@ from typing import Optional, Dict, Any, List
 from loguru import logger
 
 from apify_client import ApifyClientAsync
+from dotenv import load_dotenv
+load_dotenv()
 
 
 class FacebookApifyCrawler:
@@ -24,6 +26,7 @@ class FacebookApifyCrawler:
     ACTOR_PROFILE_POSTS = "KoJrdxJCTtpon81KY"
     ACTOR_SEARCH_POSTS = "l6CUZt8H0214D3I0N"
     ACTOR_GROUP_POSTS = "2chN8UQcH1CfxLRNE"
+    ACTOR_COMMENTS = "us5srxAYnsrkgUv2v"  # Facebook Comments Scraper
 
     def __init__(self, api_token: Optional[str] = None):
         self.api_token = api_token or os.getenv("APIFY_API_TOKEN")
@@ -47,7 +50,7 @@ class FacebookApifyCrawler:
     async def crawl_profile(
         self, 
         profile_url: str, 
-        results_limit: int = 20,
+        results_limit: int = 10,
         only_posts_newer_than: Optional[str] = None,
         only_posts_older_than: Optional[str] = None,
         **kwargs
@@ -105,7 +108,7 @@ class FacebookApifyCrawler:
             logger.error(f"Apify profile crawl failed: {e}")
             return None
 
-    async def search_posts(
+    async def search(
         self,
         query: str,
         search_type: str = "posts",
@@ -253,6 +256,66 @@ class FacebookApifyCrawler:
             return result["posts"][0]
         return None
 
+    async def crawl_comments(
+        self,
+        post_urls: List[str],
+        results_limit: int = 50,
+        include_nested_comments: bool = False,
+        view_option: str = "RANKED_UNFILTERED",
+        **kwargs
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Crawl comments from one or multiple Facebook posts.
+        
+        Args:
+            post_urls: List of Facebook post URLs to crawl comments from
+            results_limit: Maximum number of comments to retrieve per post
+            include_nested_comments: If True, includes up to 3 levels of replies (each reply is a separate result)
+            view_option: Comment sorting mode - "RANKED_THREADED", "RECENT_ACTIVITY", or "RANKED_UNFILTERED" (default)
+        
+        Returns:
+            Dict with comments data from all posts
+        """
+        if not self.client:
+            logger.error("Apify client not available")
+            return None
+
+        logger.info(f"Apify: Crawling comments from {len(post_urls)} post(s)")
+        
+        # Convert URLs to startUrls format
+        start_urls = [{"url": url} for url in post_urls]
+        
+        run_input = {
+            "startUrls": start_urls,
+            "resultsLimit": results_limit,
+            "includeNestedComments": include_nested_comments,
+            "viewOption": view_option,
+        }
+
+        try:
+            run = await self.client.actor(self.ACTOR_COMMENTS).call(run_input=run_input)
+            
+            items = []
+            async for item in self.client.dataset(run["defaultDatasetId"]).iterate_items():
+                items.append(item)
+                logger.debug(f"Comment item: {item.get('text', '')[:50]}...")
+            
+            if items:
+                return {
+                    "post_urls": post_urls,
+                    "crawled_at": time.strftime('%Y-%m-%d %H:%M:%S'),
+                    "comments_count": len(items),
+                    "comments": [self._map_comment_data(item) for item in items],
+                    "source": "apify"
+                }
+            
+            logger.warning("Apify returned no comments")
+            return None
+
+        except Exception as e:
+            logger.error(f"Apify comments crawl failed: {e}")
+            return None
+
     async def close(self):
         """Clean up resources."""
         if self.client:
@@ -264,20 +327,56 @@ class FacebookApifyCrawler:
         Map Apify result fields to internal schema.
         Field names vary by actor - this handles common patterns.
         """
+        # Extract user info
+        user_data = item.get("user", {})
+        
         return {
             "post_id": item.get("postId") or item.get("id", ""),
-            "url": item.get("postUrl") or item.get("url", ""),
-            "author": item.get("user", {}).get("name") or item.get("pageName", ""),
-            "author_url": item.get("user", {}).get("url") or item.get("pageUrl", ""),
+            "page_url": item.get("facebookUrl") or item.get("inputUrl", ""),
+            "post_url": item.get("url") or item.get("topLevelUrl", ""),
+            "page_name": item.get("pageName") or user_data.get("name", ""),
             "content": item.get("text") or item.get("message", ""),
-            "timestamp": item.get("time") or item.get("timestamp", ""),
+            "time": item.get("time", ""),
+            "timestamp": item.get("timestamp", ""),
             "reactions": {
-                "total": item.get("likes", 0) or item.get("reactionsCount", 0),
-                "breakdown": item.get("reactionCounts", {})
+                "total": item.get("likes", 0),
+                "like": item.get("reactionLikeCount", 0),
+                "love": item.get("reactionLoveCount", 0),
+                "care": item.get("reactionCareCount", 0),
+                "haha": item.get("reactionHahaCount", 0),
+                "wow": item.get("reactionWowCount", 0),
+                "sad": item.get("reactionSadCount", 0),
+                "angry": item.get("reactionAngryCount", 0),
             },
-            "comments_count": item.get("comments", 0) or item.get("commentsCount", 0),
-            "shares_count": item.get("shares", 0) or item.get("sharesCount", 0),
-            "images": item.get("images", []) or item.get("media", []),
-            "video_url": item.get("videoUrl"),
-            "raw_data": item  # Keep original for debugging
+            "comments_count": item.get("comments", 0),
+            "shares_count": item.get("shares", 0),
+            "media": item.get("media", []),
+            "link": item.get("link", "")
         }
+
+    def _map_comment_data(self, item: dict) -> Dict[str, Any]:
+        """
+        Map Apify comment result fields to internal schema.
+        """
+        # Parse likes_count - can be string or int
+        likes_count = item.get("likesCount", 0)
+        if isinstance(likes_count, str):
+            likes_count = int(likes_count) if likes_count.isdigit() else 0
+        
+        return {
+            "comment_id": item.get("id", ""),
+            "comment_url": item.get("commentUrl", ""),
+            "post_url": item.get("facebookUrl", ""),
+            "content": item.get("text", ""),
+            "author": item.get("profileName", ""),
+            "author_url": item.get("profileUrl", ""),
+            "author_id": item.get("profileId", ""),
+            "date": item.get("date", ""),
+            "likes_count": likes_count,
+            "replies_count": item.get("commentsCount", 0),
+            "threading_depth": item.get("threadingDepth", 0),  # 0 = top-level, 1+ = reply
+            "reply_to_comment_id": item.get("replyToCommentId"),  # For nested comments
+            "parent_comment": item.get("parentComment")
+        }
+
+facebook_crawler = FacebookApifyCrawler()

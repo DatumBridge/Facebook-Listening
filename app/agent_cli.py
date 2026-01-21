@@ -15,6 +15,7 @@ load_dotenv()
 async def main():
     print("Social Listening Agent CLI")
     print("--------------------------")
+    print("(Conversation history enabled: last 2 Q&A pairs)\n")
 
     while True:
         query = input("\nEnter your query (or 'quit'): ")

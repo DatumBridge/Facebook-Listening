@@ -8,6 +8,7 @@ class FacebookCrawlType(str, Enum):
     profile = "profile"
     group = "group"
     post = "post"
+    comments = "comments"
 
 
 class CrawlerBackend(str, Enum):
