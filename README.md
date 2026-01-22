@@ -19,6 +19,52 @@ A comprehensive AI-powered platform for Facebook content extraction, social list
 - **MCP Servers**: Built-in [Model Context Protocol](https://modelcontextprotocol.io/) servers for AI integration
 - **Interactive CLI**: Chat-based interface for natural language queries
 
+## 🚀 Quick Start - MCP Server
+
+**Model Context Protocol (MCP) Server** cho phép tích hợp trực tiếp với Claude Desktop và các AI clients khác.
+
+### Cài đặt và Chạy MCP Server
+
+```bash
+# 1. Cài đặt dependencies
+pip install -r requirements_mcp.txt
+
+# 2. Cấu hình environment variables (tạo file .env)
+APIFY_API_TOKEN=your_apify_token
+MONGODB_URI=mongodb://localhost:27017/social_listening
+
+# 3. Chạy MCP Server 
+# HTTP/SSE Server
+bash mcp_server_entrypoint.sh 
+# Stdio Server
+cd app
+python mcp_server.py
+```
+
+### Tích hợp với Claude Desktop
+
+Thêm vào file `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "social-listening": {
+      "command": "python",
+      "args": ["D:/Python/social_listening/main.py", "--mode", "mcp-social"],
+      "env": {
+        "PYTHONPATH": "D:/Python/social_listening"
+      }
+    }
+  }
+}
+```
+
+**Vị trí file config:**
+- Windows: `%APPDATA%\Claude\claude_desktop_config.json`
+- macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
+
+Sau khi cấu hình, restart Claude Desktop để sử dụng các tools: `crawl_facebook_profile`, `crawl_facebook_group`, `crawl_facebook_comments`, `search_facebook_posts`, `save_processed_posts`, `get_recent_posts`.
+
 ## 🏗️ Project Structure
 
 ```
