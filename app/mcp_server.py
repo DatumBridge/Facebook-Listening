@@ -38,7 +38,7 @@ from schemas.mcp_models import (
     GetPostsResponse,
     StoredPost,
 )
-from domain.crawler.apify_crawler.facebook import FacebookApifyCrawler
+from domain.crawler.apify_crawler.facebook import facebook_crawler as crawler
 from domain.processor.llm_processor import llm_processor
 from core.database import get_database
 
@@ -135,7 +135,6 @@ async def crawl_facebook_profile(
     """
     logger.info(f"MCP: Crawling profile {url} (limit={limit})")
     
-    crawler = FacebookApifyCrawler()
     try:
         result = await crawler.crawl_profile(
             profile_url=url,
@@ -185,8 +184,7 @@ async def crawl_facebook_group(
     Returns posts sorted by the specified view option.
     """
     logger.info(f"MCP: Crawling group {url} (limit={limit})")
-    
-    crawler = FacebookApifyCrawler()
+       
     try:
         result = await crawler.crawl_group(
             group_url=url,
@@ -233,8 +231,7 @@ async def search_facebook(
     Useful for finding mentions of brands, topics, or trending discussions.
     """
     logger.info(f"MCP: Searching Facebook for '{query}' (type={search_type})")
-    
-    crawler = FacebookApifyCrawler()
+      
     try:
         result = await crawler.search(
             query=query,
@@ -296,7 +293,7 @@ async def crawl_facebook_comments(
     """
     logger.info(f"MCP: Crawling comments from {len(post_urls)} post(s)")
     
-    crawler = FacebookApifyCrawler()
+    
     try:
         result = await crawler.crawl_comments(
             post_urls=post_urls,
@@ -326,63 +323,62 @@ async def crawl_facebook_comments(
 
 # ============== Analysis Tools ==============
 
-@mcp.tool()
-async def analyze_posts(
-    posts: List[dict] = Field(..., description="List of post dictionaries to analyze"),
-    crawl_comments: bool = Field(default=True, description="Crawl comments for better analysis context"),
-) -> List[AnalyzedPost]:
-    """
-    Analyze posts using LLM to extract sentiment, topics, and intent.
+# @mcp.tool()
+# async def analyze_posts(
+#     posts: List[dict] = Field(..., description="List of post dictionaries to analyze"),
+#     crawl_comments: bool = Field(default=True, description="Crawl comments for better analysis context"),
+# ) -> List[AnalyzedPost]:
+#     """
+#     Analyze posts using LLM to extract sentiment, topics, and intent.
     
-    Uses reaction data (angry=negative, love/care=positive, like only=neutral)
-    and comment content to improve sentiment accuracy.
+#     Uses reaction data (angry=negative, love/care=positive, like only=neutral)
+#     and comment content to improve sentiment accuracy.
     
-    Input posts should have: post_id, post_url, content, reactions, comments_count
-    """
-    logger.info(f"MCP: Analyzing {len(posts)} posts (crawl_comments={crawl_comments})")
+#     Input posts should have: post_id, post_url, content, reactions, comments_count
+#     """
+#     logger.info(f"MCP: Analyzing {len(posts)} posts (crawl_comments={crawl_comments})")
     
-    analyzed_posts = []
-    crawler = FacebookApifyCrawler() if crawl_comments else None
+#     analyzed_posts = []
     
-    try:
-        for post_data in posts:
-            # Convert to model
-            post = _dict_to_post(post_data)
+#     try:
+#         for post_data in posts:
+#             # Convert to model
+#             post = _dict_to_post(post_data)
             
-            if not post.content:
-                continue
+#             if not post.content:
+#                 continue
             
-            # Crawl comments if enabled
-            comments = []
-            if crawl_comments and post.post_url:
-                try:
-                    result = await crawler.crawl_comments(
-                        post_urls=[post.post_url],
-                        results_limit=100,
-                        include_nested_comments=False,
-                        view_option="RANKED_UNFILTERED",
-                    )
-                    if result and result.get("comments"):
-                        comments = [_dict_to_comment(c) for c in result["comments"]]
-                except Exception as e:
-                    logger.warning(f"Failed to crawl comments for {post.post_url}: {e}")
+#             # Crawl comments if enabled
+#             comments = []
+#             if crawl_comments and post.post_url:
+#                 try:
+#                     result = await crawler.crawl_comments(
+#                         post_urls=[post.post_url],
+#                         results_limit=100,
+#                         include_nested_comments=False,
+#                         view_option="RANKED_UNFILTERED",
+#                     )
+#                     if result and result.get("comments"):
+#                         comments = [_dict_to_comment(c) for c in result["comments"]]
+#                 except Exception as e:
+#                     logger.warning(f"Failed to crawl comments for {post.post_url}: {e}")
             
-            # Prepare and analyze
-            analysis_data = _prepare_analysis_data(post, comments)
-            analysis_result = await llm_processor.analyze_post(analysis_data)
+#             # Prepare and analyze
+#             analysis_data = _prepare_analysis_data(post, comments)
+#             analysis_result = await llm_processor.analyze_post(analysis_data)
             
-            # Build analyzed post
-            analyzed = AnalyzedPost(
-                **post.model_dump(),
-                analysis=PostAnalysis(**analysis_result.model_dump()) if analysis_result else None,
-                comments_analyzed=len(comments),
-            )
-            analyzed_posts.append(analyzed)
-    finally:
-        if crawler:
-            await crawler.close()
+#             # Build analyzed post
+#             analyzed = AnalyzedPost(
+#                 **post.model_dump(),
+#                 analysis=PostAnalysis(**analysis_result.model_dump()) if analysis_result else None,
+#                 comments_analyzed=len(comments),
+#             )
+#             analyzed_posts.append(analyzed)
+#     finally:
+#         if crawler:
+#             await crawler.close()
     
-    return analyzed_posts
+#     return analyzed_posts
 
 
 # ============== Storage Tools ==============
@@ -539,52 +535,52 @@ async def get_posts(
         )
 
 
-@mcp.tool()
-async def get_sentiment_stats() -> dict:
-    """
-    Get aggregated sentiment statistics from stored posts.
-    Returns counts and percentages for each sentiment type.
-    """
-    logger.info("MCP: Getting sentiment statistics")
+# @mcp.tool()
+# async def get_sentiment_stats() -> dict:
+#     """
+#     Get aggregated sentiment statistics from stored posts.
+#     Returns counts and percentages for each sentiment type.
+#     """
+#     logger.info("MCP: Getting sentiment statistics")
     
-    try:
-        db = await get_database()
-        collection = db["posts"]
+#     try:
+#         db = await get_database()
+#         collection = db["posts"]
         
-        # Aggregate sentiment counts
-        pipeline = [
-            {"$match": {"analysis.sentiment": {"$exists": True}}},
-            {"$group": {
-                "_id": "$analysis.sentiment",
-                "count": {"$sum": 1},
-                "avg_score": {"$avg": "$analysis.sentiment_score"},
-            }},
-        ]
+#         # Aggregate sentiment counts
+#         pipeline = [
+#             {"$match": {"analysis.sentiment": {"$exists": True}}},
+#             {"$group": {
+#                 "_id": "$analysis.sentiment",
+#                 "count": {"$sum": 1},
+#                 "avg_score": {"$avg": "$analysis.sentiment_score"},
+#             }},
+#         ]
         
-        cursor = collection.aggregate(pipeline)
-        results = await cursor.to_list(length=10)
+#         cursor = collection.aggregate(pipeline)
+#         results = await cursor.to_list(length=10)
         
-        # Build stats
-        total = sum(r["count"] for r in results)
-        stats = {
-            "total_analyzed": total,
-            "sentiments": {},
-        }
+#         # Build stats
+#         total = sum(r["count"] for r in results)
+#         stats = {
+#             "total_analyzed": total,
+#             "sentiments": {},
+#         }
         
-        for r in results:
-            sentiment = r["_id"]
-            count = r["count"]
-            stats["sentiments"][sentiment] = {
-                "count": count,
-                "percentage": round((count / total * 100) if total > 0 else 0, 2),
-                "avg_score": round(r["avg_score"], 3),
-            }
+#         for r in results:
+#             sentiment = r["_id"]
+#             count = r["count"]
+#             stats["sentiments"][sentiment] = {
+#                 "count": count,
+#                 "percentage": round((count / total * 100) if total > 0 else 0, 2),
+#                 "avg_score": round(r["avg_score"], 3),
+#             }
         
-        return stats
+#         return stats
         
-    except Exception as e:
-        logger.error(f"Error getting sentiment stats: {e}")
-        return {"error": str(e)}
+#     except Exception as e:
+#         logger.error(f"Error getting sentiment stats: {e}")
+#         return {"error": str(e)}
 
 
 # ============== HTTP App for SSE mode ==============
