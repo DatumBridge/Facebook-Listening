@@ -27,11 +27,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
+# Create non-root user
+RUN groupadd -r appuser -g 1000 && \
+    useradd -r -u 1000 -g appuser -s /sbin/nologin -c "Application user" appuser
+
 # Copy virtual environment from builder
 COPY --from=builder /opt/venv /opt/venv
 
 # Copy application code
 COPY . .
+
+# Change ownership of application files
+RUN chown -R appuser:appuser /app /opt/venv
 
 # Set environment variables
 ENV PATH="/opt/venv/bin:$PATH" \
@@ -44,6 +51,9 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
 
 # Expose port
 EXPOSE 8000
+
+# Switch to non-root user
+USER appuser
 
 # Run the application
 CMD ["uvicorn", "app.mcp_server:http_app", "--host", "0.0.0.0", "--port", "8000"]
