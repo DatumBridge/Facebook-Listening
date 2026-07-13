@@ -153,11 +153,29 @@ class StoredPost(AnalyzedPost):
 
 
 class SavePostsResponse(BaseModel):
-    """Response from saving posts"""
+    """Response from saving posts into short-term memory"""
     success: bool = Field(..., description="Whether operation succeeded")
     message: str = Field(..., description="Status message")
-    saved_count: int = Field(default=0, description="Number of new posts saved")
-    updated_count: int = Field(default=0, description="Number of existing posts updated")
+    saved_count: int = Field(
+        default=0,
+        description="Number of *new* post_ids inserted (0 is OK if they already existed)",
+    )
+    updated_count: int = Field(
+        default=0,
+        description="Number of existing post_ids refreshed in memory",
+    )
+    persisted_count: int = Field(
+        default=0,
+        description="saved_count + updated_count — total posts written this call",
+    )
+    skipped_count: int = Field(
+        default=0,
+        description="Input rows skipped (missing post_id/url)",
+    )
+    memory_size: int = Field(
+        default=0,
+        description="Total posts currently in short-term memory after this call",
+    )
 
 
 class GetPostsResponse(BaseModel):

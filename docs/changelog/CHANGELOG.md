@@ -17,6 +17,8 @@
 - `SearchResponse` includes `run_id` / `dataset_id` / `saved_count` / `updated_count`
 - `GetPostsResponse.source` is `memory` | `database` | `input`
 - Tunables: `MEMORY_MAX_POSTS`, `MEMORY_TTL_SEC`, `SEARCH_AUTO_SAVE`, `APIFY_DATASET_READ_*`
+- `save_posts` response clarifies that `saved_count=0` + `updated_count>0` means posts
+  already existed in short-term memory; adds `persisted_count` / `memory_size`
 
 ## 2026-07-11
 

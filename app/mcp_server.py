@@ -41,7 +41,7 @@ from schemas.mcp_models import (
 from domain.crawler.apify_crawler.facebook import facebook_crawler as crawler
 from domain.processor.llm_processor import llm_processor
 from core.mcp_errors import raise_tool_error
-from core.post_store import list_stored_posts, search_result_to_post_doc, upsert_posts
+from core.post_store import list_stored_posts, memory_post_store, search_result_to_post_doc, upsert_posts
 
 
 # Initialize MCP Server
@@ -478,22 +478,70 @@ async def save_posts(
     posts: List[dict] = Field(..., description="List of analyzed posts to save"),
 ) -> SavePostsResponse:
     """
-    Save posts into MCP short-term memory (dedupe by post_id).
-    MongoDB is optional and only used when POST_STORE_MIRROR_MONGO=true.
+    Upsert posts into MCP short-term memory (dedupe by post_id).
+
+    If the same posts were already stored by search_facebook / get_posts earlier
+    in this process, saved_count will be 0 and updated_count will be > 0 — that
+    is success, not an empty save. Check persisted_count (= saved + updated).
     """
     logger.info(f"MCP: Saving {len(posts)} posts to short-term memory")
     
     try:
+        if not posts:
+            return SavePostsResponse(
+                success=False,
+                message=(
+                    "No posts in the save_posts input. Bind posts/results from an "
+                    "upstream stage (e.g. stage-1.output.results or stage-2.output.posts)."
+                ),
+                saved_count=0,
+                updated_count=0,
+                persisted_count=0,
+                skipped_count=0,
+                memory_size=memory_post_store.size(),
+            )
+
         saved_count, updated_count, skipped = await upsert_posts(posts)
+        persisted = saved_count + updated_count
+        mem_size = memory_post_store.size()
+
+        if persisted == 0:
+            return SavePostsResponse(
+                success=False,
+                message=(
+                    f"No posts persisted (skipped={skipped}). Each item needs post_id or url. "
+                    f"Memory currently holds {mem_size} post(s)."
+                ),
+                saved_count=0,
+                updated_count=0,
+                persisted_count=0,
+                skipped_count=skipped,
+                memory_size=mem_size,
+            )
+
+        # Clarify: updated-only is normal when stage-1 already wrote the same post_ids.
+        if saved_count == 0 and updated_count > 0:
+            msg = (
+                f"OK: refreshed {updated_count} post(s) already in short-term memory "
+                f"(from an earlier search/crawl in this MCP process). "
+                f"persisted_count={persisted}, memory_size={mem_size}."
+            )
+        else:
+            msg = (
+                f"OK: persisted {persisted} post(s) "
+                f"({saved_count} new, {updated_count} updated"
+                + (f", {skipped} skipped" if skipped else "")
+                + f"). memory_size={mem_size}."
+            )
+
         return SavePostsResponse(
             success=True,
-            message=(
-                f"Saved {saved_count} new posts, updated {updated_count} existing posts "
-                f"in short-term memory"
-                + (f" (skipped {skipped})" if skipped else "")
-            ),
+            message=msg,
             saved_count=saved_count,
             updated_count=updated_count,
+            persisted_count=persisted,
+            skipped_count=skipped,
+            memory_size=mem_size,
         )
         
     except Exception as e:
@@ -503,6 +551,9 @@ async def save_posts(
             message=f"Error: {str(e)}",
             saved_count=0,
             updated_count=0,
+            persisted_count=0,
+            skipped_count=0,
+            memory_size=memory_post_store.size(),
         )
 
 

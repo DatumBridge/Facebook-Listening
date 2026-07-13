@@ -22,6 +22,9 @@ MongoDB is **not required** for this path.
 - Memory is process-local: restarts / multiple replicas do not share it.
 - Caps: `MEMORY_MAX_POSTS` (default 500), `MEMORY_TTL_SEC` (default 3600).
 - Optional durable mirror: `POST_STORE_MIRROR_MONGO=true` + `MONGODB_URL`.
+- **`save_posts` with `saved_count=0` and `updated_count>0` is success** — those
+  post_ids were already written by `search_facebook` / crawl earlier. Use
+  `persisted_count` (= saved + updated), not `saved_count` alone.
 
 ## Alternative: bind Stage-1 results
 
