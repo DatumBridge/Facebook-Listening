@@ -13,3 +13,13 @@ class ExternalServiceError(AppError):
 class AuthenticationError(AppError):
     """Authentication failed"""
     pass
+
+
+class ApifyConfigError(AuthenticationError):
+    """APIFY_API_TOKEN missing or client not initialized."""
+    pass
+
+
+class ApifyAuthError(AuthenticationError):
+    """Apify rejected the API token (invalid, expired, or revoked)."""
+    pass

@@ -122,6 +122,14 @@ class SearchResponse(BaseModel):
     results_count: int = Field(default=0, description="Number of results")
     results: List[SearchResult] = Field(default_factory=list, description="Search results")
     crawled_at: str = Field(default="", description="Search timestamp")
+    run_id: Optional[str] = Field(
+        default=None,
+        description="Apify run id — compare with Console URL /actors/runs/<run_id>",
+    )
+    dataset_id: Optional[str] = Field(
+        default=None,
+        description="Apify default dataset id for this run",
+    )
 
 
 # ============== Storage Models ==============

@@ -11,7 +11,7 @@ class Database:
 
     def connect(self):
         """Connect to MongoDB"""
-        db_url = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+        db_url = os.getenv("MONGODB_URL") or os.getenv("MONGODB_URI") or "mongodb://localhost:27017"
         try:
             self.client = AsyncIOMotorClient(db_url)
             logger.info(f"Connected to MongoDB at {db_url}")

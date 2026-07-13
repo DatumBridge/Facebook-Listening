@@ -33,6 +33,11 @@ pip install -r requirements_mcp.txt
 APIFY_API_TOKEN=your_apify_token
 MONGODB_URI=mongodb://localhost:27017/social_listening
 
+# Validate token after start (MCP tool):
+#   check_apify_status  → expect status "ok"
+# If crawl/search return a tool error mentioning APIFY_API_TOKEN, fix the secret and restart.
+# See docs/technical/configuration.md
+
 # 3. Chạy MCP Server 
 # HTTP/SSE Server
 bash mcp_server_entrypoint.sh 
@@ -392,3 +397,55 @@ Edit `app/core/llm.py` to change:
 - Temperature (creativity vs. consistency)
 - Token limits
 - Retry strategies
+
+## Troubleshooting (MCBP / LangGraph)
+
+### `get_posts` fails with `limit` / `int_parsing` / `input_value='limit'`
+
+This is usually **not** a bug in this MCP server's `get_posts` schema. The
+workflow executor sent the string `"limit"` (the parameter name) instead of an
+integer. Fix is in LangGraph tool-parameter binding and design conversion
+(identity `parameterMapping`); see DatumBridge ADR-0003.
+
+Correct call shape:
+
+```json
+{"limit": 10, "sentiment": "negative"}
+```
+
+Incorrect (causes the error):
+
+```json
+{"limit": "limit"}
+```
+
+In Studio: set a static integer for `limit`, bind it to an upstream number
+field, or leave it unbound to use the default (`10`).
+
+### `search_facebook` fails with `query` / `string_type` / `input_value=None`
+
+`query` is **required**. The workflow sent `null` (unbound or unresolved
+upstream). Bind `query` to a static search phrase or an upstream string output
+in Studio; do not leave it empty/null.
+
+### Crawl/search always returns zero results (or now a clear Apify error)
+
+**Most common cause:** missing or invalid `APIFY_API_TOKEN` on the
+`social-listening` deployment.
+
+1. Confirm the secret is set in the running container/process (not only in
+   `.env.example`). Locally: copy `.env.example` → `.env` and fill the token.
+2. Restart the MCP server after changing env.
+3. Call MCP tool `check_apify_status`. Expect `status: "ok"`.
+4. If the tool errors with `APIFY_API_TOKEN is not set` or `rejected the API
+   token`, fix the secret at
+   [Apify Integrations](https://console.apify.com/account/integrations).
+5. If status is ok but results are still empty, the Apify actor run succeeded
+   with no rows (query/page genuinely empty or actor limits) — check Apify
+   console run history for the actor.
+6. If **Apify Console shows dataset rows** but MCP still returns
+   `results_count: 0`, redeploy the field-mapping fix and compare pod logs for
+   `raw_items=` vs `mapped=`. Also remember `get_posts` only reads MongoDB after
+   `save_posts` — it will stay empty if the workflow never saved.
+
+Docs: `docs/technical/configuration.md`, `docs/adr/ADR-0001.md`.

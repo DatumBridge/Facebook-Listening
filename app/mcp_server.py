@@ -41,6 +41,7 @@ from schemas.mcp_models import (
 from domain.crawler.apify_crawler.facebook import facebook_crawler as crawler
 from domain.processor.llm_processor import llm_processor
 from core.database import get_database
+from core.mcp_errors import raise_tool_error
 
 
 # Initialize MCP Server
@@ -60,6 +61,11 @@ mcp = FastMCP(
 
 
 # ============== Helper Functions ==============
+
+def _raise_tool_error(exc: Exception) -> None:
+    """Backward-compatible alias for raise_tool_error."""
+    raise_tool_error(exc)
+
 
 def _dict_to_post(item: dict) -> FacebookPost:
     """Convert raw dict to FacebookPost model"""
@@ -117,6 +123,22 @@ def _prepare_analysis_data(post: FacebookPost, comments: List[FacebookComment]) 
 # ============== Crawler Tools ==============
 
 @mcp.tool()
+async def check_apify_status() -> dict:
+    """
+    Verify APIFY_API_TOKEN is configured and accepted by Apify.
+    Call this first when crawl/search tools return errors or unexpected empty results.
+    Does not print the token value.
+    """
+    logger.info("MCP: Checking Apify connection status")
+    try:
+        return await crawler.verify_connection()
+    except Exception as e:
+        logger.error(f"Apify status check failed: {e}")
+        _raise_tool_error(e)
+        raise
+
+
+@mcp.tool()
 async def crawl_facebook_profile(
     url: str = Field(..., description="Facebook profile/page URL (e.g., https://www.facebook.com/VPBank)"),
     limit: int = Field(default=10, description="Maximum number of posts to retrieve"),
@@ -132,6 +154,7 @@ async def crawl_facebook_profile(
     """
     Crawl recent posts from a Facebook profile or page.
     Returns posts with content, reactions breakdown, comments count, and shares count.
+    Fails with a clear error if APIFY_API_TOKEN is missing or invalid (does not return empty results).
     """
     logger.info(f"MCP: Crawling profile {url} (limit={limit})")
     
@@ -142,26 +165,19 @@ async def crawl_facebook_profile(
             only_posts_newer_than=only_posts_newer_than,
             only_posts_older_than=only_posts_older_than,
         )
-        
-        if result and result.get("posts"):
-            posts = [_dict_to_post(p) for p in result["posts"]]
-            return ProfileCrawlResponse(
-                url=url,
-                type="profile",
-                posts_count=len(posts),
-                posts=posts,
-                crawled_at=result.get("crawled_at", datetime.now().isoformat()),
-                source="apify",
-            )
-        
+        posts = [_dict_to_post(p) for p in result.get("posts", [])]
         return ProfileCrawlResponse(
             url=url,
             type="profile",
-            posts_count=0,
-            posts=[],
-            crawled_at=datetime.now().isoformat(),
+            posts_count=len(posts),
+            posts=posts,
+            crawled_at=result.get("crawled_at", datetime.now().isoformat()),
             source="apify",
         )
+    except Exception as e:
+        logger.error(f"MCP crawl_facebook_profile failed: {e}")
+        _raise_tool_error(e)
+        raise
     finally:
         await crawler.close()
 
@@ -182,6 +198,7 @@ async def crawl_facebook_group(
     """
     Crawl posts from a Facebook Group.
     Returns posts sorted by the specified view option.
+    Fails with a clear error if APIFY_API_TOKEN is missing or invalid.
     """
     logger.info(f"MCP: Crawling group {url} (limit={limit})")
        
@@ -192,26 +209,19 @@ async def crawl_facebook_group(
             view_option=view_option,
             only_posts_newer_than=only_posts_newer_than,
         )
-        
-        if result and result.get("posts"):
-            posts = [_dict_to_post(p) for p in result["posts"]]
-            return ProfileCrawlResponse(
-                url=url,
-                type="group",
-                posts_count=len(posts),
-                posts=posts,
-                crawled_at=result.get("crawled_at", datetime.now().isoformat()),
-                source="apify",
-            )
-        
+        posts = [_dict_to_post(p) for p in result.get("posts", [])]
         return ProfileCrawlResponse(
             url=url,
             type="group",
-            posts_count=0,
-            posts=[],
-            crawled_at=datetime.now().isoformat(),
+            posts_count=len(posts),
+            posts=posts,
+            crawled_at=result.get("crawled_at", datetime.now().isoformat()),
             source="apify",
         )
+    except Exception as e:
+        logger.error(f"MCP crawl_facebook_group failed: {e}")
+        _raise_tool_error(e)
+        raise
     finally:
         await crawler.close()
 
@@ -219,7 +229,7 @@ async def crawl_facebook_group(
 @mcp.tool()
 async def search_facebook(
     query: str = Field(..., description="Search keyword or phrase"),
-    search_type: str = Field(default="posts", description="Type: 'posts', 'pages', or 'places'"),
+    search_type: str = Field(default="posts", description="Type: 'posts', 'pages', 'places', or 'global'"),
     limit: int = Field(default=20, description="Maximum number of results"),
     recent_posts: bool = Field(default=True, description="Filter for recent posts only"),
     location: Optional[str] = Field(default=None, description="Location filter (e.g., 'Hanoi, Vietnam')"),
@@ -229,6 +239,7 @@ async def search_facebook(
     """
     Search Facebook for posts, pages, or places using keywords.
     Useful for finding mentions of brands, topics, or trending discussions.
+    Fails with a clear error if APIFY_API_TOKEN is missing or invalid (does not return empty results).
     """
     logger.info(f"MCP: Searching Facebook for '{query}' (type={search_type})")
       
@@ -242,37 +253,41 @@ async def search_facebook(
             start_date=start_date,
             end_date=end_date,
         )
-        
-        if result and result.get("results"):
-            # Map raw results to SearchResult model
-            search_results = []
-            for item in result["results"]:
-                search_results.append(SearchResult(
-                    post_id=item.get("postId") or item.get("id"),
-                    url=item.get("url", ""),
-                    content=item.get("text") or item.get("message", ""),
-                    author=item.get("pageName") or item.get("user", {}).get("name"),
-                    time=item.get("time"),
-                    reactions_count=item.get("likes", 0),
-                    comments_count=item.get("comments", 0),
-                    shares_count=item.get("shares", 0),
-                ))
-            
-            return SearchResponse(
-                query=query,
-                search_type=search_type,
-                results_count=len(search_results),
-                results=search_results,
-                crawled_at=result.get("crawled_at", datetime.now().isoformat()),
-            )
-        
+        # Crawler already normalizes camelCase/snake_case Apify fields.
+        search_results = []
+        for item in result.get("results", []):
+            try:
+                search_results.append(
+                    SearchResult(
+                        post_id=item.get("post_id"),
+                        url=item.get("url") or "",
+                        content=item.get("content") or "",
+                        author=item.get("author"),
+                        time=item.get("time"),
+                        reactions_count=item.get("reactions_count") or 0,
+                        comments_count=item.get("comments_count") or 0,
+                        shares_count=item.get("shares_count") or 0,
+                    )
+                )
+            except Exception as map_err:
+                logger.warning(f"Skipping unmappable search item: {map_err}; keys={list(item)[:20]}")
+        logger.info(
+            f"MCP search_facebook query='{query}' apify_count={result.get('results_count')} "
+            f"mapped={len(search_results)} run_id={result.get('run_id')}"
+        )
         return SearchResponse(
             query=query,
             search_type=search_type,
-            results_count=0,
-            results=[],
-            crawled_at=datetime.now().isoformat(),
+            results_count=len(search_results),
+            results=search_results,
+            crawled_at=result.get("crawled_at") or datetime.now().isoformat(),
+            run_id=result.get("run_id"),
+            dataset_id=result.get("dataset_id"),
         )
+    except Exception as e:
+        logger.error(f"MCP search_facebook failed: {e}")
+        _raise_tool_error(e)
+        raise
     finally:
         await crawler.close()
 
@@ -290,9 +305,9 @@ async def crawl_facebook_comments(
     """
     Crawl comments from one or multiple Facebook posts.
     Returns comments with author info, content, likes, and threading information.
+    Fails with a clear error if APIFY_API_TOKEN is missing or invalid.
     """
     logger.info(f"MCP: Crawling comments from {len(post_urls)} post(s)")
-    
     
     try:
         result = await crawler.crawl_comments(
@@ -301,22 +316,17 @@ async def crawl_facebook_comments(
             include_nested_comments=include_nested_comments,
             view_option=view_option,
         )
-        
-        if result and result.get("comments"):
-            comments = [_dict_to_comment(c) for c in result["comments"]]
-            return CommentsResponse(
-                post_urls=post_urls,
-                comments_count=len(comments),
-                comments=comments,
-                crawled_at=result.get("crawled_at", datetime.now().isoformat()),
-            )
-        
+        comments = [_dict_to_comment(c) for c in result.get("comments", [])]
         return CommentsResponse(
             post_urls=post_urls,
-            comments_count=0,
-            comments=[],
-            crawled_at=datetime.now().isoformat(),
+            comments_count=len(comments),
+            comments=comments,
+            crawled_at=result.get("crawled_at", datetime.now().isoformat()),
         )
+    except Exception as e:
+        logger.error(f"MCP crawl_facebook_comments failed: {e}")
+        _raise_tool_error(e)
+        raise
     finally:
         await crawler.close()
 
@@ -401,8 +411,16 @@ async def save_posts(
         updated_count = 0
         
         for post in posts:
-            post_id = post.get("post_id")
+            # Accept camelCase / url fallback so search→save does not silently drop rows
+            post_id = (
+                post.get("post_id")
+                or post.get("postId")
+                or post.get("id")
+                or post.get("url")
+                or post.get("post_url")
+            )
             if not post_id:
+                logger.warning(f"Skipping save: post has no post_id/url; keys={list(post)[:20]}")
                 continue
             
             # Check for existing

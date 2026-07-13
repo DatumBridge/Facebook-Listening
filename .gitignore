@@ -44,9 +44,8 @@ coverage.xml
 *.py,cover
 .hypothesis/
 .pytest_cache/
-test_*.py
+# Local scratch only — committed tests/ is allowed
 test.py
-tests/
 
 # Virtual environments
 .venv/
