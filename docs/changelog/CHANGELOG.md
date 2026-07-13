@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- **Apify client 3.x `Run` model** — `actor.call()` returns a pydantic `Run` with `default_dataset_id` (not a camelCase dict). Crawler now normalizes Run/dict and reads dataset items instead of raising `invalid run object`.
 - **False empty `search_facebook` while Apify Console shows Output rows**: dataset items can lag after run SUCCEEDED; crawler now retries dataset reads with backoff via run-scoped `run(id).dataset()`
 - `search_facebook` field mapping now accepts camelCase and snake_case Apify rows (`post_id`/`postId`, `message`/`text`, nested `author.name`, null counts)
 - Null/string/dict reaction counts no longer raise Pydantic errors that made workflows look like “0 results” while Apify Console showed dataset output

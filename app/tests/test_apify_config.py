@@ -20,8 +20,96 @@ from core.mcp_errors import raise_tool_error as _raise_tool_error  # noqa: E402
 from domain.crawler.apify_crawler.facebook import (  # noqa: E402
     FacebookApifyCrawler,
     _is_auth_failure,
+    _normalize_apify_obj,
+    _run_ids,
     _sanitize_error_detail,
 )
+
+
+async def _empty_async_iter():
+    if False:  # pragma: no cover
+        yield None
+
+
+async def _items_async_iter(items):
+    for item in items:
+        yield item
+
+
+def test_normalize_apify_run_model_snake_case_fields():
+    """apify-client 3.x returns Run models with default_dataset_id — must not raise."""
+
+    class FakeRun:
+        def model_dump(self, by_alias=True, mode="python"):
+            if by_alias:
+                return {
+                    "id": "Qj4AuMq5xBXPauqnx",
+                    "defaultDatasetId": "Fnsyh5GRqYPNWXEwO",
+                    "status": "SUCCEEDED",
+                }
+            return {
+                "id": "Qj4AuMq5xBXPauqnx",
+                "default_dataset_id": "Fnsyh5GRqYPNWXEwO",
+                "status": "SUCCEEDED",
+            }
+
+    run = FakeRun()
+    data = _normalize_apify_obj(run)
+    assert data["id"] == "Qj4AuMq5xBXPauqnx"
+    assert data["defaultDatasetId"] == "Fnsyh5GRqYPNWXEwO"
+    assert _run_ids(run) == ("Qj4AuMq5xBXPauqnx", "Fnsyh5GRqYPNWXEwO")
+
+
+def test_search_accepts_run_model_not_only_dict(monkeypatch):
+    monkeypatch.setenv("APIFY_API_TOKEN", "apify_test_token_not_real")
+    import domain.crawler.apify_crawler.facebook as fb_mod
+
+    monkeypatch.setattr(fb_mod, "_DATASET_READ_ATTEMPTS", 1)
+    monkeypatch.setattr(fb_mod, "_DATASET_READ_INITIAL_DELAY_SEC", 0)
+
+    class FakeRun:
+        def model_dump(self, by_alias=True, mode="python"):
+            payload = {
+                "id": "Qj4AuMq5xBXPauqnx",
+                "default_dataset_id": "Fnsyh5GRqYPNWXEwO",
+                "status": "SUCCEEDED",
+            }
+            if by_alias:
+                return {
+                    "id": "Qj4AuMq5xBXPauqnx",
+                    "defaultDatasetId": "Fnsyh5GRqYPNWXEwO",
+                    "status": "SUCCEEDED",
+                }
+            return payload
+
+    crawler = FacebookApifyCrawler()
+    sample = {
+        "post_id": "1",
+        "message": "AI trend",
+        "url": "https://facebook.com/p/1",
+        "author": {"name": "Page"},
+    }
+    mock_actor = MagicMock()
+    mock_actor.call = AsyncMock(return_value=FakeRun())
+    mock_dataset = MagicMock()
+    mock_dataset.iterate_items = MagicMock(return_value=_items_async_iter([sample]))
+    mock_dataset.get = AsyncMock(return_value={"itemCount": 1})
+    mock_run = MagicMock()
+    mock_run.dataset.return_value = mock_dataset
+    mock_client = MagicMock()
+    mock_client.actor.return_value = mock_actor
+    mock_client.dataset.return_value = mock_dataset
+    mock_client.run.return_value = mock_run
+    crawler.client = mock_client
+
+    async def _run():
+        result = await crawler.search(query="AI", max_posts=5)
+        assert result["results_count"] == 1
+        assert result["run_id"] == "Qj4AuMq5xBXPauqnx"
+        assert result["dataset_id"] == "Fnsyh5GRqYPNWXEwO"
+        assert result["results"][0]["content"] == "AI trend"
+
+    asyncio.run(_run())
 
 
 def test_missing_token_raises_config_error(monkeypatch):
@@ -198,20 +286,12 @@ def test_verify_connection_auth_failure(monkeypatch):
     asyncio.run(_run())
 
 
-async def _empty_async_iter():
-    if False:  # pragma: no cover
-        yield None
-
-
-async def _items_async_iter(items):
-    for item in items:
-        yield item
-
-
 def _mock_successful_empty_run(crawler: FacebookApifyCrawler, run_id: str = "run-empty"):
     """Actor call succeeds; dataset has zero items."""
     mock_actor = MagicMock()
-    mock_actor.call = AsyncMock(return_value={"id": run_id, "defaultDatasetId": "ds-empty", "status": "SUCCEEDED"})
+    mock_actor.call = AsyncMock(
+        return_value={"id": run_id, "defaultDatasetId": "ds-empty", "status": "SUCCEEDED"}
+    )
     mock_dataset = MagicMock()
     mock_dataset.iterate_items = MagicMock(return_value=_empty_async_iter())
     mock_dataset.get = AsyncMock(return_value={"itemCount": 0})
@@ -231,9 +311,6 @@ def _mock_successful_empty_run(crawler: FacebookApifyCrawler, run_id: str = "run
 def test_search_successful_empty_dataset_returns_zero_not_error(monkeypatch):
     """ADR-0001: successful Apify run with zero items is empty success, not a tool error."""
     monkeypatch.setenv("APIFY_API_TOKEN", "apify_test_token_not_real")
-    monkeypatch.setenv("APIFY_DATASET_READ_ATTEMPTS", "1")
-    monkeypatch.setenv("APIFY_DATASET_READ_INITIAL_DELAY_SEC", "0")
-    # Re-import constants are module-level; patch on crawler module
     import domain.crawler.apify_crawler.facebook as fb_mod
 
     monkeypatch.setattr(fb_mod, "_DATASET_READ_ATTEMPTS", 1)

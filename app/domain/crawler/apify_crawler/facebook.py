@@ -67,6 +67,77 @@ def _first_nonempty(*values: Any) -> Any:
     return None
 
 
+def _normalize_apify_obj(obj: Any) -> Dict[str, Any]:
+    """
+    Normalize Apify client responses to a plain dict.
+
+    apify-client >= 3.x returns pydantic models (e.g. ``Run``) with snake_case
+    fields (``default_dataset_id``). Older clients returned camelCase dicts
+    (``defaultDatasetId``). Downstream code expects dict access with both shapes.
+    """
+    if obj is None:
+        return {}
+    if isinstance(obj, dict):
+        data: Dict[str, Any] = dict(obj)
+    elif hasattr(obj, "model_dump"):
+        # Prefer aliases when present, then merge snake_case so either key works.
+        try:
+            data = obj.model_dump(by_alias=True, mode="python")
+        except TypeError:
+            data = obj.model_dump()
+        try:
+            snake = obj.model_dump(by_alias=False, mode="python")
+        except TypeError:
+            snake = {}
+        if isinstance(snake, dict):
+            for key, value in snake.items():
+                data.setdefault(key, value)
+    elif hasattr(obj, "dict"):
+        data = obj.dict()
+    elif hasattr(obj, "__dict__"):
+        data = {k: v for k, v in vars(obj).items() if not k.startswith("_")}
+    else:
+        raise ExternalServiceError(
+            f"Apify returned an unsupported object type {type(obj).__name__}: {obj!r}"
+        )
+
+    if not isinstance(data, dict):
+        raise ExternalServiceError(
+            f"Apify returned a non-mapping object after normalize: {type(data).__name__}"
+        )
+
+    # Promote snake_case → camelCase for keys our crawler historically used.
+    snake_to_camel = {
+        "default_dataset_id": "defaultDatasetId",
+        "default_key_value_store_id": "defaultKeyValueStoreId",
+        "default_request_queue_id": "defaultRequestQueueId",
+        "act_id": "actId",
+        "user_id": "userId",
+        "item_count": "itemCount",
+        "clean_item_count": "cleanItemCount",
+        "status_message": "statusMessage",
+    }
+    for snake, camel in snake_to_camel.items():
+        if data.get(camel) in (None, "") and data.get(snake) is not None:
+            data[camel] = data[snake]
+
+    return data
+
+
+def _run_ids(run: Any) -> tuple[Optional[str], Optional[str]]:
+    """Extract (run_id, dataset_id) from a dict or Apify Run model."""
+    data = _normalize_apify_obj(run) if run is not None else {}
+    run_id = data.get("id")
+    dataset_id = _first_nonempty(
+        data.get("defaultDatasetId"),
+        data.get("default_dataset_id"),
+    )
+    return (
+        str(run_id) if run_id is not None else None,
+        str(dataset_id) if dataset_id is not None else None,
+    )
+
+
 def _as_int(value: Any, default: int = 0) -> int:
     """Coerce Apify count fields (int/float/str/dict/null) to int safely."""
     if value is None or isinstance(value, bool):
@@ -187,7 +258,7 @@ class FacebookApifyCrawler:
     async def _fetch_dataset_items(
         self,
         client: ApifyClientAsync,
-        run: Dict[str, Any],
+        run: Any,
         *,
         action: str,
     ) -> List[dict]:
@@ -197,12 +268,16 @@ class FacebookApifyCrawler:
         Apify's Python client documents that dataset totals/items can lag right after
         a run finishes — a single immediate iterate_items() may return [] while the
         Console Output tab already shows rows. Retry with backoff before accepting empty.
+
+        apify-client 3.x returns a ``Run`` model (not a dict); we normalize both shapes.
         """
-        if not isinstance(run, dict):
-            raise ExternalServiceError(f"Apify {action} returned an invalid run object: {run!r}")
+        run = _normalize_apify_obj(run)
 
         run_id = run.get("id")
-        dataset_id = run.get("defaultDatasetId")
+        dataset_id = _first_nonempty(
+            run.get("defaultDatasetId"),
+            run.get("default_dataset_id"),
+        )
         status = run.get("status")
         if status in ("FAILED", "ABORTED", "TIMED-OUT"):
             raise ExternalServiceError(
@@ -210,11 +285,13 @@ class FacebookApifyCrawler:
             )
 
         if not dataset_id and run_id:
-            refreshed = await client.run(run_id).get()
-            if isinstance(refreshed, dict):
-                run = refreshed
-                dataset_id = run.get("defaultDatasetId")
-                status = run.get("status") or status
+            refreshed = _normalize_apify_obj(await client.run(run_id).get())
+            dataset_id = _first_nonempty(
+                refreshed.get("defaultDatasetId"),
+                refreshed.get("default_dataset_id"),
+            )
+            status = refreshed.get("status") or status
+            run = refreshed or run
 
         if not dataset_id:
             raise ExternalServiceError(
@@ -231,10 +308,10 @@ class FacebookApifyCrawler:
             try:
                 if run_id:
                     async for item in client.run(run_id).dataset().iterate_items():
-                        items.append(item)
+                        items.append(item if isinstance(item, dict) else _normalize_apify_obj(item))
                 else:
                     async for item in client.dataset(dataset_id).iterate_items():
-                        items.append(item)
+                        items.append(item if isinstance(item, dict) else _normalize_apify_obj(item))
             except Exception as e:
                 logger.warning(
                     f"Apify {action} dataset iterate failed "
@@ -251,11 +328,13 @@ class FacebookApifyCrawler:
 
             reported_count = None
             try:
-                meta = await client.dataset(dataset_id).get()
-                if isinstance(meta, dict):
-                    reported_count = meta.get("itemCount")
-                    if reported_count is None:
-                        reported_count = meta.get("cleanItemCount")
+                meta = _normalize_apify_obj(await client.dataset(dataset_id).get())
+                reported_count = _first_nonempty(
+                    meta.get("itemCount"),
+                    meta.get("item_count"),
+                    meta.get("cleanItemCount"),
+                    meta.get("clean_item_count"),
+                )
             except Exception as e:
                 logger.warning(
                     f"Apify {action} dataset.get failed attempt={attempt}: "
@@ -288,8 +367,12 @@ class FacebookApifyCrawler:
         """
         client = self._require_client()
         try:
-            user = await client.user().get()
-            username = user.get("username") or user.get("id") or "unknown"
+            user = _normalize_apify_obj(await client.user().get())
+            username = (
+                user.get("username")
+                or user.get("id")
+                or "unknown"
+            )
             logger.info(f"Apify token verified for user={username}")
             return {
                 "status": "ok",
@@ -342,7 +425,8 @@ class FacebookApifyCrawler:
 
         try:
             run = await client.actor(self.ACTOR_PROFILE_POSTS).call(run_input=run_input)
-            items = await self._fetch_dataset_items(client, run or {}, action="profile crawl")
+            items = await self._fetch_dataset_items(client, run, action="profile crawl")
+            run_id, dataset_id = _run_ids(run)
 
             if not items:
                 logger.warning("Apify returned no items for profile (run succeeded)")
@@ -354,8 +438,8 @@ class FacebookApifyCrawler:
                 "posts_count": len(items),
                 "posts": [self._map_post_data(item) for item in items],
                 "source": "apify",
-                "run_id": (run or {}).get("id"),
-                "dataset_id": (run or {}).get("defaultDatasetId"),
+                "run_id": run_id,
+                "dataset_id": dataset_id,
             }
         except (ApifyConfigError, ApifyAuthError, ExternalServiceError):
             raise
@@ -400,11 +484,11 @@ class FacebookApifyCrawler:
 
         try:
             run = await client.actor(self.ACTOR_SEARCH_POSTS).call(run_input=run_input)
-            items = await self._fetch_dataset_items(client, run or {}, action="search")
+            items = await self._fetch_dataset_items(client, run, action="search")
             mapped = [self._map_search_data(item) for item in items]
-            dataset_id = (run or {}).get("defaultDatasetId")
+            run_id, dataset_id = _run_ids(run)
             logger.info(
-                f"Apify search query='{query}' run_id={(run or {}).get('id')} "
+                f"Apify search query='{query}' run_id={run_id} "
                 f"dataset_id={dataset_id} raw_items={len(items)} mapped={len(mapped)}"
             )
             if items and mapped:
@@ -423,7 +507,7 @@ class FacebookApifyCrawler:
                 "results_count": len(mapped),
                 "results": mapped,
                 "source": "apify",
-                "run_id": (run or {}).get("id"),
+                "run_id": run_id,
                 "dataset_id": dataset_id,
             }
         except (ApifyConfigError, ApifyAuthError, ExternalServiceError):
@@ -463,7 +547,8 @@ class FacebookApifyCrawler:
 
         try:
             run = await client.actor(self.ACTOR_GROUP_POSTS).call(run_input=run_input)
-            items = await self._fetch_dataset_items(client, run or {}, action="group crawl")
+            items = await self._fetch_dataset_items(client, run, action="group crawl")
+            run_id, dataset_id = _run_ids(run)
 
             if not items:
                 logger.warning("Apify returned no items for group (run succeeded)")
@@ -475,8 +560,8 @@ class FacebookApifyCrawler:
                 "posts_count": len(items),
                 "posts": [self._map_post_data(item) for item in items],
                 "source": "apify",
-                "run_id": (run or {}).get("id"),
-                "dataset_id": (run or {}).get("defaultDatasetId"),
+                "run_id": run_id,
+                "dataset_id": dataset_id,
             }
         except (ApifyConfigError, ApifyAuthError, ExternalServiceError):
             raise
@@ -527,7 +612,8 @@ class FacebookApifyCrawler:
 
         try:
             run = await client.actor(self.ACTOR_COMMENTS).call(run_input=run_input)
-            items = await self._fetch_dataset_items(client, run or {}, action="comments crawl")
+            items = await self._fetch_dataset_items(client, run, action="comments crawl")
+            run_id, dataset_id = _run_ids(run)
 
             if not items:
                 logger.warning("Apify returned no comments (run succeeded)")
@@ -538,8 +624,8 @@ class FacebookApifyCrawler:
                 "comments_count": len(items),
                 "comments": [self._map_comment_data(item) for item in items],
                 "source": "apify",
-                "run_id": (run or {}).get("id"),
-                "dataset_id": (run or {}).get("defaultDatasetId"),
+                "run_id": run_id,
+                "dataset_id": dataset_id,
             }
         except (ApifyConfigError, ApifyAuthError, ExternalServiceError):
             raise
