@@ -4,18 +4,19 @@
 
 ### Fixed
 
+- **Stage-2 `get_posts` empty after Stage-1 search** — `get_posts` now reads **MCP short-term in-memory store** populated by `search_facebook` / crawl tools (MongoDB not required).
 - **Apify client 3.x `Run` model** — `actor.call()` returns a pydantic `Run` with `default_dataset_id` (not a camelCase dict). Crawler now normalizes Run/dict and reads dataset items instead of raising `invalid run object`.
 - **False empty `search_facebook` while Apify Console shows Output rows**: dataset items can lag after run SUCCEEDED; crawler now retries dataset reads with backoff via run-scoped `run(id).dataset()`
 - `search_facebook` field mapping now accepts camelCase and snake_case Apify rows (`post_id`/`postId`, `message`/`text`, nested `author.name`, null counts)
 - Null/string/dict reaction counts no longer raise Pydantic errors that made workflows look like “0 results” while Apify Console showed dataset output
-- `save_posts` accepts `postId` / `url` fallbacks so search→save→`get_posts` does not silently drop every row
-- `MONGODB_URI` is accepted as an alias of `MONGODB_URL` for storage tools
 
 ### Changed
 
-- Apify search path logs `raw_items` / `mapped` / `run_id` / `dataset_id` for easier Console vs MCP comparison
-- `SearchResponse` includes optional `run_id` / `dataset_id` so Studio Stage-1 can be matched to `console.apify.com/actors/runs/<run_id>`
-- Tunables: `APIFY_DATASET_READ_ATTEMPTS` (default 6), `APIFY_DATASET_READ_INITIAL_DELAY_SEC` (default 0.75)
+- Default post store is process **in-memory** short-term memory; Mongo is optional (`POST_STORE_MIRROR_MONGO`)
+- Apify search path logs `raw_items` / `mapped` / `run_id` / `dataset_id`
+- `SearchResponse` includes `run_id` / `dataset_id` / `saved_count` / `updated_count`
+- `GetPostsResponse.source` is `memory` | `database` | `input`
+- Tunables: `MEMORY_MAX_POSTS`, `MEMORY_TTL_SEC`, `SEARCH_AUTO_SAVE`, `APIFY_DATASET_READ_*`
 
 ## 2026-07-11
 

@@ -130,6 +130,14 @@ class SearchResponse(BaseModel):
         default=None,
         description="Apify default dataset id for this run",
     )
+    saved_count: int = Field(
+        default=0,
+        description="How many search hits were auto-saved to MongoDB for get_posts",
+    )
+    updated_count: int = Field(
+        default=0,
+        description="How many existing MongoDB posts were updated from this search",
+    )
 
 
 # ============== Storage Models ==============
@@ -153,7 +161,15 @@ class SavePostsResponse(BaseModel):
 
 
 class GetPostsResponse(BaseModel):
-    """Response from getting posts from DB"""
+    """Response from getting posts from DB or upstream stage input"""
     posts: List[StoredPost] = Field(default_factory=list, description="Retrieved posts")
     total_count: int = Field(default=0, description="Total posts returned")
     query_filter: Optional[Dict[str, Any]] = Field(default=None, description="Filter used")
+    source: str = Field(
+        default="memory",
+        description="Where posts came from: 'memory', 'database', or 'input'",
+    )
+    message: Optional[str] = Field(
+        default=None,
+        description="Operator hint when empty (e.g. search results were not saved)",
+    )

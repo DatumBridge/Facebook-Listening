@@ -40,8 +40,8 @@ from schemas.mcp_models import (
 )
 from domain.crawler.apify_crawler.facebook import facebook_crawler as crawler
 from domain.processor.llm_processor import llm_processor
-from core.database import get_database
 from core.mcp_errors import raise_tool_error
+from core.post_store import list_stored_posts, search_result_to_post_doc, upsert_posts
 
 
 # Initialize MCP Server
@@ -52,8 +52,9 @@ mcp = FastMCP(
     - Crawling Facebook profiles, pages, groups, and posts
     - Searching Facebook for posts by keywords
     - Analyzing post sentiment, topics, and intent using LLM
-    - Storing and retrieving analyzed posts from database
-    
+    - Short-term in-memory storage so get_posts can read prior search/crawl results
+      in the same MCP process (MongoDB is optional)
+
     Use these tools to monitor social media mentions, analyze sentiment,
     and track brand perception across Facebook.
     """,
@@ -65,6 +66,42 @@ mcp = FastMCP(
 def _raise_tool_error(exc: Exception) -> None:
     """Backward-compatible alias for raise_tool_error."""
     raise_tool_error(exc)
+
+
+def _docs_to_stored_posts(docs: List[dict]) -> List[StoredPost]:
+    """Convert store documents to StoredPost models."""
+    out: List[StoredPost] = []
+    for doc in docs:
+        try:
+            reactions_data = doc.get("reactions") or {}
+            reactions = Reactions(**reactions_data) if isinstance(reactions_data, dict) else Reactions()
+            analysis = None
+            if doc.get("analysis"):
+                analysis = PostAnalysis(**doc["analysis"])
+            out.append(
+                StoredPost(
+                    _id=str(doc["_id"]) if doc.get("_id") is not None else None,
+                    post_id=doc.get("post_id", ""),
+                    page_url=doc.get("page_url", ""),
+                    post_url=doc.get("post_url", ""),
+                    page_name=doc.get("page_name", ""),
+                    content=doc.get("content", ""),
+                    time=doc.get("time", ""),
+                    timestamp=doc.get("timestamp"),
+                    reactions=reactions,
+                    comments_count=doc.get("comments_count", 0),
+                    shares_count=doc.get("shares_count", 0),
+                    media=doc.get("media", []) or [],
+                    link=doc.get("link"),
+                    analysis=analysis,
+                    comments_analyzed=doc.get("comments_analyzed", 0),
+                    saved_at=doc.get("saved_at", ""),
+                    updated_at=doc.get("updated_at"),
+                )
+            )
+        except Exception as e:
+            logger.warning(f"Skipping stored post: {e}")
+    return out
 
 
 def _dict_to_post(item: dict) -> FacebookPost:
@@ -166,6 +203,11 @@ async def crawl_facebook_profile(
             only_posts_older_than=only_posts_older_than,
         )
         posts = [_dict_to_post(p) for p in result.get("posts", [])]
+        if posts:
+            try:
+                await upsert_posts([p.model_dump() for p in posts], query=url)
+            except Exception as mem_err:
+                logger.warning(f"profile crawl memory upsert failed: {mem_err}")
         return ProfileCrawlResponse(
             url=url,
             type="profile",
@@ -210,6 +252,11 @@ async def crawl_facebook_group(
             only_posts_newer_than=only_posts_newer_than,
         )
         posts = [_dict_to_post(p) for p in result.get("posts", [])]
+        if posts:
+            try:
+                await upsert_posts([p.model_dump() for p in posts], query=url)
+            except Exception as mem_err:
+                logger.warning(f"group crawl memory upsert failed: {mem_err}")
         return ProfileCrawlResponse(
             url=url,
             type="group",
@@ -235,11 +282,21 @@ async def search_facebook(
     location: Optional[str] = Field(default=None, description="Location filter (e.g., 'Hanoi, Vietnam')"),
     start_date: Optional[str] = Field(default=None, description="Start date filter (YYYY-MM-DD)"),
     end_date: Optional[str] = Field(default=None, description="End date filter (YYYY-MM-DD)"),
+    persist: bool = Field(
+        default=True,
+        description=(
+            "If true (default), keep search hits in MCP short-term memory so a following "
+            "get_posts stage can read them in the same process. Set false to skip."
+        ),
+    ),
 ) -> SearchResponse:
     """
     Search Facebook for posts, pages, or places using keywords.
     Useful for finding mentions of brands, topics, or trending discussions.
     Fails with a clear error if APIFY_API_TOKEN is missing or invalid (does not return empty results).
+
+    By default, results are kept in process short-term memory so workflow stage-2
+    `get_posts` can retrieve them without MongoDB. `get_posts` does NOT call Apify.
     """
     logger.info(f"MCP: Searching Facebook for '{query}' (type={search_type})")
       
@@ -271,9 +328,30 @@ async def search_facebook(
                 )
             except Exception as map_err:
                 logger.warning(f"Skipping unmappable search item: {map_err}; keys={list(item)[:20]}")
+
+        saved_count = 0
+        updated_count = 0
+        auto_save = persist and os.getenv("SEARCH_AUTO_SAVE", "true").lower() not in (
+            "0",
+            "false",
+            "no",
+        )
+        if search_results and auto_save:
+            try:
+                saved_count, updated_count, skipped = await upsert_posts(
+                    search_results, query=query
+                )
+                logger.info(
+                    f"MCP search_facebook memory upsert "
+                    f"saved={saved_count} updated={updated_count} skipped={skipped}"
+                )
+            except Exception as save_err:
+                logger.error(f"MCP search_facebook memory upsert failed: {save_err}")
+
         logger.info(
             f"MCP search_facebook query='{query}' apify_count={result.get('results_count')} "
-            f"mapped={len(search_results)} run_id={result.get('run_id')}"
+            f"mapped={len(search_results)} run_id={result.get('run_id')} "
+            f"saved={saved_count} updated={updated_count}"
         )
         return SearchResponse(
             query=query,
@@ -283,6 +361,8 @@ async def search_facebook(
             crawled_at=result.get("crawled_at") or datetime.now().isoformat(),
             run_id=result.get("run_id"),
             dataset_id=result.get("dataset_id"),
+            saved_count=saved_count,
+            updated_count=updated_count,
         )
     except Exception as e:
         logger.error(f"MCP search_facebook failed: {e}")
@@ -398,68 +478,20 @@ async def save_posts(
     posts: List[dict] = Field(..., description="List of analyzed posts to save"),
 ) -> SavePostsResponse:
     """
-    Save analyzed posts to the database.
-    Deduplicates by post_id - existing posts get their analysis updated.
+    Save posts into MCP short-term memory (dedupe by post_id).
+    MongoDB is optional and only used when POST_STORE_MIRROR_MONGO=true.
     """
-    logger.info(f"MCP: Saving {len(posts)} posts to database")
+    logger.info(f"MCP: Saving {len(posts)} posts to short-term memory")
     
     try:
-        db = await get_database()
-        collection = db["posts"]
-        
-        saved_count = 0
-        updated_count = 0
-        
-        for post in posts:
-            # Accept camelCase / url fallback so search→save does not silently drop rows
-            post_id = (
-                post.get("post_id")
-                or post.get("postId")
-                or post.get("id")
-                or post.get("url")
-                or post.get("post_url")
-            )
-            if not post_id:
-                logger.warning(f"Skipping save: post has no post_id/url; keys={list(post)[:20]}")
-                continue
-            
-            # Check for existing
-            existing = await collection.find_one({"post_id": post_id})
-            
-            if existing:
-                # Update existing
-                await collection.update_one(
-                    {"post_id": post_id},
-                    {"$set": {
-                        "analysis": post.get("analysis"),
-                        "comments_analyzed": post.get("comments_analyzed", 0),
-                        "updated_at": datetime.now().isoformat(),
-                    }}
-                )
-                updated_count += 1
-            else:
-                # Insert new
-                doc = {
-                    "post_id": post_id,
-                    "page_url": post.get("page_url"),
-                    "post_url": post.get("post_url"),
-                    "page_name": post.get("page_name"),
-                    "content": post.get("content"),
-                    "time": post.get("time"),
-                    "timestamp": post.get("timestamp"),
-                    "reactions": post.get("reactions", {}),
-                    "comments_count": post.get("comments_count", 0),
-                    "shares_count": post.get("shares_count", 0),
-                    "analysis": post.get("analysis"),
-                    "comments_analyzed": post.get("comments_analyzed", 0),
-                    "saved_at": datetime.now().isoformat(),
-                }
-                await collection.insert_one(doc)
-                saved_count += 1
-        
+        saved_count, updated_count, skipped = await upsert_posts(posts)
         return SavePostsResponse(
             success=True,
-            message=f"Saved {saved_count} new posts, updated {updated_count} existing posts",
+            message=(
+                f"Saved {saved_count} new posts, updated {updated_count} existing posts "
+                f"in short-term memory"
+                + (f" (skipped {skipped})" if skipped else "")
+            ),
             saved_count=saved_count,
             updated_count=updated_count,
         )
@@ -482,74 +514,85 @@ async def get_posts(
         description="Filter by sentiment: 'positive', 'negative', or 'neutral'"
     ),
     page_name: Optional[str] = Field(default=None, description="Filter by page/profile name"),
+    posts: Optional[List[dict]] = Field(
+        default=None,
+        description=(
+            "Optional upstream posts/results (e.g. bind stage-1.output.results). "
+            "When provided, returns these instead of short-term memory. "
+            "get_posts never calls Apify — use search_facebook / crawl_* to crawl."
+        ),
+    ),
+    results: Optional[List[dict]] = Field(
+        default=None,
+        description="Alias of `posts` for binding search_facebook.results from a prior stage.",
+    ),
 ) -> GetPostsResponse:
     """
-    Retrieve posts from the database with optional filters.
-    Returns posts sorted by most recently saved.
+    Retrieve posts from MCP short-term memory (or an upstream stage binding).
+
+    Important: this tool does NOT crawl Facebook. Stage-1 `search_facebook` /
+    crawl tools write into process memory by default; then this tool reads them.
+    MongoDB is not required.
     """
     logger.info(f"MCP: Getting posts (limit={limit}, sentiment={sentiment}, page={page_name})")
-    
-    try:
-        db = await get_database()
-        collection = db["posts"]
-        
-        # Build query
-        query = {}
-        if sentiment:
-            query["analysis.sentiment"] = sentiment
-        if page_name:
-            query["page_name"] = {"$regex": page_name, "$options": "i"}
-        
-        # Execute query
-        cursor = collection.find(query).sort("saved_at", -1).limit(limit)
-        results = await cursor.to_list(length=limit)
-        
-        # Convert to models
-        posts = []
-        for doc in results:
-            doc["_id"] = str(doc["_id"])
-            
-            # Build reactions model
-            reactions_data = doc.get("reactions", {})
-            reactions = Reactions(**reactions_data) if reactions_data else Reactions()
-            
-            # Build analysis model if exists
-            analysis = None
-            if doc.get("analysis"):
-                analysis = PostAnalysis(**doc["analysis"])
-            
-            posts.append(StoredPost(
-                _id=doc["_id"],
-                post_id=doc.get("post_id", ""),
-                page_url=doc.get("page_url", ""),
-                post_url=doc.get("post_url", ""),
-                page_name=doc.get("page_name", ""),
-                content=doc.get("content", ""),
-                time=doc.get("time", ""),
-                timestamp=doc.get("timestamp"),
-                reactions=reactions,
-                comments_count=doc.get("comments_count", 0),
-                shares_count=doc.get("shares_count", 0),
-                media=doc.get("media", []),
-                link=doc.get("link"),
-                analysis=analysis,
-                comments_analyzed=doc.get("comments_analyzed", 0),
-                saved_at=doc.get("saved_at", ""),
-                updated_at=doc.get("updated_at"),
-            ))
-        
+
+    # Prefer explicit upstream binding from search_facebook workflows.
+    incoming = posts if posts is not None else results
+    if incoming is not None:
+        if not isinstance(incoming, list):
+            incoming = [incoming]
+        mapped_posts = []
+        for raw in incoming[: max(limit, 0) or 10]:
+            doc = search_result_to_post_doc(raw)
+            if not doc:
+                continue
+            public = {k: v for k, v in doc.items() if not k.startswith("_")}
+            mapped_posts.extend(_docs_to_stored_posts([public]))
         return GetPostsResponse(
-            posts=posts,
-            total_count=len(posts),
-            query_filter=query if query else None,
+            posts=mapped_posts,
+            total_count=len(mapped_posts),
+            query_filter={"source": "input"},
+            source="input",
+            message=None if mapped_posts else (
+                "Upstream posts/results binding was empty. "
+                "Call search_facebook first (persist=true) or bind stage-1.output.results."
+            ),
         )
-        
+
+    try:
+        docs, source = await list_stored_posts(
+            limit=limit, page_name=page_name, sentiment=sentiment
+        )
+        out_posts = _docs_to_stored_posts(docs)
+        query_filter = {}
+        if sentiment:
+            query_filter["sentiment"] = sentiment
+        if page_name:
+            query_filter["page_name"] = page_name
+
+        empty_hint = None
+        if not out_posts:
+            empty_hint = (
+                "No posts in short-term memory. get_posts does not crawl Facebook — "
+                "run search_facebook or crawl_* first in this MCP process "
+                "(persist=true), or bind get_posts.results to stage-1.output.results."
+            )
+
+        return GetPostsResponse(
+            posts=out_posts,
+            total_count=len(out_posts),
+            query_filter=query_filter or None,
+            source=source,
+            message=empty_hint,
+        )
     except Exception as e:
         logger.error(f"Error getting posts: {e}")
         return GetPostsResponse(
             posts=[],
             total_count=0,
             query_filter=None,
+            source="memory",
+            message=f"Short-term memory read failed: {e}",
         )
 
 

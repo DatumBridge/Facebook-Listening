@@ -31,9 +31,9 @@ MCP tool: check_apify_status
 | Tool error: `invalid run object: Run(...)` | Undeployed apify-client 3.x compatibility — redeploy social-listening (normalizes `Run` / `default_dataset_id`) |
 | MCP `isError: true` but workflow continues | Undeployed LangGraph fix — tool nodes must set `status: failed` on `isError` |
 | `results_count: 0` with no error and Apify dataset empty | Token OK; query/page genuinely empty or actor returned no rows |
-| `get_posts` empty after successful search | Expected unless workflow called `save_posts` — `get_posts` reads MongoDB only |
+| `get_posts` empty after successful search | Same MCP process? Memory is process-local. Ensure Stage-1 ran with `persist=true` on this replica; or bind `results` ← `stage-1.output.results` |
 | `save_posts` saved_count 0 | Rows lacked `post_id`/`url` (fixed fallbacks) or Mongo `MONGODB_URL` misconfigured |
 
 ### Other variables
 
-See `.env.example` for `MONGODB_URI` and `AIHUB_*`.
+See `.env.example` for `MONGODB_URI` / `MONGODB_URL`, `SEARCH_AUTO_SAVE`, and `AIHUB_*`.
