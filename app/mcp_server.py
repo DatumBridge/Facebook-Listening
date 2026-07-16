@@ -14,7 +14,7 @@ Usage:
 
 import os
 import sys
-from typing import Optional, List
+from typing import Optional, List, Union
 from datetime import datetime
 from loguru import logger
 
@@ -275,9 +275,15 @@ async def crawl_facebook_group(
 
 @mcp.tool()
 async def search_facebook(
-    query: str = Field(..., description="Search keyword or phrase"),
+    query: Union[str, List[str]] = Field(
+        ...,
+        description=(
+            "Search keyword or phrase, or a list of keywords to search sequentially "
+            "(results are merged and deduplicated by post URL)."
+        ),
+    ),
     search_type: str = Field(default="posts", description="Type: 'posts', 'pages', 'places', or 'global'"),
-    limit: int = Field(default=20, description="Maximum number of results"),
+    limit: int = Field(default=20, description="Maximum number of results per keyword search"),
     recent_posts: bool = Field(default=True, description="Filter for recent posts only"),
     location: Optional[str] = Field(default=None, description="Location filter (e.g., 'Hanoi, Vietnam')"),
     start_date: Optional[str] = Field(default=None, description="Start date filter (YYYY-MM-DD)"),
@@ -295,74 +301,127 @@ async def search_facebook(
     Useful for finding mentions of brands, topics, or trending discussions.
     Fails with a clear error if APIFY_API_TOKEN is missing or invalid (does not return empty results).
 
+    Pass a single string or a list of strings for ``query``. Multiple keywords are searched
+    sequentially and combined (deduplicated by post URL).
+
     By default, results are kept in process short-term memory so workflow stage-2
     `get_posts` can retrieve them without MongoDB. `get_posts` does NOT call Apify.
     """
-    logger.info(f"MCP: Searching Facebook for '{query}' (type={search_type})")
-      
-    try:
-        result = await crawler.search(
-            query=query,
-            search_type=search_type,
-            max_posts=limit,
-            recent_posts=recent_posts,
-            location=location,
-            start_date=start_date,
-            end_date=end_date,
-        )
-        # Crawler already normalizes camelCase/snake_case Apify fields.
-        search_results = []
-        for item in result.get("results", []):
-            try:
-                search_results.append(
-                    SearchResult(
-                        post_id=item.get("post_id"),
-                        url=item.get("url") or "",
-                        content=item.get("content") or "",
-                        author=item.get("author"),
-                        time=item.get("time"),
-                        reactions_count=item.get("reactions_count") or 0,
-                        comments_count=item.get("comments_count") or 0,
-                        shares_count=item.get("shares_count") or 0,
-                    )
-                )
-            except Exception as map_err:
-                logger.warning(f"Skipping unmappable search item: {map_err}; keys={list(item)[:20]}")
+    queries: List[str] = []
+    if isinstance(query, str):
+        q = query.strip()
+        if q:
+            queries = [q]
+    else:
+        for item in query:
+            if isinstance(item, str):
+                s = item.strip()
+                if s:
+                    queries.append(s)
 
-        saved_count = 0
-        updated_count = 0
-        auto_save = persist and os.getenv("SEARCH_AUTO_SAVE", "true").lower() not in (
-            "0",
-            "false",
-            "no",
-        )
-        if search_results and auto_save:
-            try:
-                saved_count, updated_count, skipped = await upsert_posts(
-                    search_results, query=query
-                )
-                logger.info(
-                    f"MCP search_facebook memory upsert "
-                    f"saved={saved_count} updated={updated_count} skipped={skipped}"
-                )
-            except Exception as save_err:
-                logger.error(f"MCP search_facebook memory upsert failed: {save_err}")
+    if not queries:
+        raise_tool_error(ValueError("search_facebook requires at least one non-empty query string"))
+
+    query_label = queries[0] if len(queries) == 1 else ", ".join(queries)
+    logger.info(
+        f"MCP: Searching Facebook for {len(queries)} keyword(s): {query_label} (type={search_type})"
+    )
+
+    search_results: List[SearchResult] = []
+    seen_urls: set[str] = set()
+    last_run_id: Optional[str] = None
+    last_dataset_id: Optional[str] = None
+    last_crawled_at: Optional[str] = None
+    total_saved = 0
+    total_updated = 0
+
+    try:
+        for q in queries:
+            result = await crawler.search(
+                query=q,
+                search_type=search_type,
+                max_posts=limit,
+                recent_posts=recent_posts,
+                location=location,
+                start_date=start_date,
+                end_date=end_date,
+            )
+            last_run_id = result.get("run_id") or last_run_id
+            last_dataset_id = result.get("dataset_id") or last_dataset_id
+            last_crawled_at = result.get("crawled_at") or last_crawled_at
+
+            for item in result.get("results", []):
+                try:
+                    url = (item.get("url") or "").strip()
+                    if url and url in seen_urls:
+                        continue
+                    if url:
+                        seen_urls.add(url)
+                    search_results.append(
+                        SearchResult(
+                            post_id=item.get("post_id"),
+                            url=url,
+                            content=item.get("content") or "",
+                            author=item.get("author"),
+                            time=item.get("time"),
+                            reactions_count=item.get("reactions_count") or 0,
+                            comments_count=item.get("comments_count") or 0,
+                            shares_count=item.get("shares_count") or 0,
+                        )
+                    )
+                except Exception as map_err:
+                    logger.warning(
+                        f"Skipping unmappable search item for query='{q}': {map_err}; keys={list(item)[:20]}"
+                    )
+
+            auto_save = persist and os.getenv("SEARCH_AUTO_SAVE", "true").lower() not in (
+                "0",
+                "false",
+                "no",
+            )
+            if auto_save and result.get("results"):
+                try:
+                    batch_results = [
+                        SearchResult(
+                            post_id=item.get("post_id"),
+                            url=(item.get("url") or "").strip(),
+                            content=item.get("content") or "",
+                            author=item.get("author"),
+                            time=item.get("time"),
+                            reactions_count=item.get("reactions_count") or 0,
+                            comments_count=item.get("comments_count") or 0,
+                            shares_count=item.get("shares_count") or 0,
+                        )
+                        for item in result.get("results", [])
+                        if (item.get("url") or "").strip()
+                    ]
+                    if batch_results:
+                        saved_count, updated_count, skipped = await upsert_posts(
+                            batch_results, query=q
+                        )
+                        total_saved += saved_count
+                        total_updated += updated_count
+                        logger.info(
+                            f"MCP search_facebook memory upsert query='{q}' "
+                            f"saved={saved_count} updated={updated_count} skipped={skipped}"
+                        )
+                except Exception as save_err:
+                    logger.error(f"MCP search_facebook memory upsert failed for query='{q}': {save_err}")
 
         logger.info(
-            f"MCP search_facebook query='{query}' apify_count={result.get('results_count')} "
-            f"mapped={len(search_results)} run_id={result.get('run_id')} "
-            f"saved={saved_count} updated={updated_count}"
+            f"MCP search_facebook queries={len(queries)} merged={len(search_results)} "
+            f"run_id={last_run_id} saved={total_saved} updated={total_updated}"
         )
         return SearchResponse(
-            query=query,
+            query=query_label,
             search_type=search_type,
             results_count=len(search_results),
             results=search_results,
-            crawled_at=result.get("crawled_at") or datetime.now().isoformat(),
-            run_id=result.get("run_id"),
-            dataset_id=result.get("dataset_id"),
-            saved_count=saved_count,
-            updated_count=updated_count,
+            crawled_at=last_crawled_at or datetime.now().isoformat(),
+            run_id=last_run_id,
+            dataset_id=last_dataset_id,
+            saved_count=total_saved,
+            updated_count=total_updated,
         )
     except Exception as e:
         logger.error(f"MCP search_facebook failed: {e}")
