@@ -117,7 +117,11 @@ class SearchResult(BaseModel):
 
 class SearchResponse(BaseModel):
     """Response from Facebook search"""
-    query: str = Field(..., description="Search query used")
+    query: str = Field(..., description="Search query used (comma-joined when multiple keywords)")
+    queries: List[str] = Field(
+        default_factory=list,
+        description="Individual keywords that were searched (after truncation/cap)",
+    )
     search_type: str = Field(default="posts", description="Type of search performed")
     results_count: int = Field(default=0, description="Number of results")
     results: List[SearchResult] = Field(default_factory=list, description="Search results")
@@ -137,6 +141,14 @@ class SearchResponse(BaseModel):
     updated_count: int = Field(
         default=0,
         description="How many existing MongoDB posts were updated from this search",
+    )
+    skipped_queries: List[str] = Field(
+        default_factory=list,
+        description="Keywords skipped because SEARCH_MAX_QUERIES was exceeded",
+    )
+    failed_queries: List[Dict[str, str]] = Field(
+        default_factory=list,
+        description="Keywords that failed during sequential search ({query, error})",
     )
 
 

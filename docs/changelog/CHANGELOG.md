@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-07-16
+
+### Fixed
+- **`search_facebook` list `query` validation / timeout** — Accept `query` as string or list (`Any` to avoid FastMCP string-only rejection). Cap with `SEARCH_MAX_QUERIES` (default 10). Continue on per-keyword Apify failures; only fail when all keywords fail. Response includes `queries`, `skipped_queries`, `failed_queries`.
+
+### Changed
+- Multi-keyword search is sequential with merge/dedupe by post URL; `limit` applies per keyword.
+
 ## 2026-07-13
 
 ### Fixed

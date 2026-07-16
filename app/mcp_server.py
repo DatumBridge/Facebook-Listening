@@ -14,7 +14,7 @@ Usage:
 
 import os
 import sys
-from typing import Optional, List, Union
+from typing import Any, Optional, List, Union
 from datetime import datetime
 from loguru import logger
 
@@ -40,6 +40,7 @@ from schemas.mcp_models import (
 )
 from domain.crawler.apify_crawler.facebook import facebook_crawler as crawler
 from domain.processor.llm_processor import llm_processor
+from core.exceptions import ApifyAuthError, ApifyConfigError
 from core.mcp_errors import raise_tool_error
 from core.post_store import list_stored_posts, memory_post_store, search_result_to_post_doc, upsert_posts
 
@@ -273,13 +274,38 @@ async def crawl_facebook_group(
         await crawler.close()
 
 
+def _normalize_search_queries(query: Any) -> List[str]:
+    """Accept str | list[str] | nested shapes and return non-empty keyword strings."""
+    queries: List[str] = []
+    if query is None:
+        return queries
+    if isinstance(query, str):
+        s = query.strip()
+        return [s] if s else []
+    if isinstance(query, list):
+        for item in query:
+            if isinstance(item, str):
+                s = item.strip()
+                if s:
+                    queries.append(s)
+            elif item is not None:
+                s = str(item).strip()
+                if s:
+                    queries.append(s)
+        return queries
+    # Unexpected scalar/object — stringify only if useful
+    s = str(query).strip()
+    return [s] if s else []
+
+
 @mcp.tool()
 async def search_facebook(
-    query: Union[str, List[str]] = Field(
+    query: Any = Field(
         ...,
         description=(
-            "Search keyword or phrase, or a list of keywords to search sequentially "
-            "(results are merged and deduplicated by post URL)."
+            "Search keyword (string) OR list of keywords. When a list is provided, "
+            "each keyword is searched sequentially and results are merged/deduplicated "
+            "by post URL. Large lists are capped by SEARCH_MAX_QUERIES (default 10)."
         ),
     ),
     search_type: str = Field(default="posts", description="Type: 'posts', 'pages', 'places', or 'global'"),
@@ -302,29 +328,36 @@ async def search_facebook(
     Fails with a clear error if APIFY_API_TOKEN is missing or invalid (does not return empty results).
 
     Pass a single string or a list of strings for ``query``. Multiple keywords are searched
-    sequentially and combined (deduplicated by post URL).
+    sequentially and combined (deduplicated by post URL). Per-keyword failures are recorded
+    in ``failed_queries`` and do not abort the whole batch unless every keyword fails.
 
     By default, results are kept in process short-term memory so workflow stage-2
     `get_posts` can retrieve them without MongoDB. `get_posts` does NOT call Apify.
     """
-    queries: List[str] = []
-    if isinstance(query, str):
-        q = query.strip()
-        if q:
-            queries = [q]
-    else:
-        for item in query:
-            if isinstance(item, str):
-                s = item.strip()
-                if s:
-                    queries.append(s)
+    # Use Any (not Union[str, List[str]]) so FastMCP/Pydantic does not reject list
+    # inputs when the published registry schema still says type=string.
+    all_queries = _normalize_search_queries(query)
+    if not all_queries:
+        raise_tool_error(
+            ValueError(
+                "search_facebook requires query as a non-empty string or list of strings "
+                f"(got {type(query).__name__})"
+            )
+        )
 
-    if not queries:
-        raise_tool_error(ValueError("search_facebook requires at least one non-empty query string"))
+    max_queries = max(1, int(os.getenv("SEARCH_MAX_QUERIES", "10")))
+    skipped_queries = all_queries[max_queries:]
+    queries = all_queries[:max_queries]
+    if skipped_queries:
+        logger.warning(
+            f"MCP search_facebook truncating {len(all_queries)} keywords to "
+            f"SEARCH_MAX_QUERIES={max_queries}; skipped={len(skipped_queries)}"
+        )
 
     query_label = queries[0] if len(queries) == 1 else ", ".join(queries)
     logger.info(
-        f"MCP: Searching Facebook for {len(queries)} keyword(s): {query_label} (type={search_type})"
+        f"MCP: Searching Facebook for {len(queries)}/{len(all_queries)} keyword(s) "
+        f"(type={search_type})"
     )
 
     search_results: List[SearchResult] = []
@@ -334,18 +367,30 @@ async def search_facebook(
     last_crawled_at: Optional[str] = None
     total_saved = 0
     total_updated = 0
+    failed_queries: List[dict] = []
 
     try:
         for q in queries:
-            result = await crawler.search(
-                query=q,
-                search_type=search_type,
-                max_posts=limit,
-                recent_posts=recent_posts,
-                location=location,
-                start_date=start_date,
-                end_date=end_date,
-            )
+            try:
+                result = await crawler.search(
+                    query=q,
+                    search_type=search_type,
+                    max_posts=limit,
+                    recent_posts=recent_posts,
+                    location=location,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+            except Exception as search_err:
+                err_text = str(search_err)[:300]
+                logger.error(f"MCP search_facebook keyword failed query='{q}': {err_text}")
+                failed_queries.append({"query": q, "error": err_text})
+                # Auth/config failures should abort — retrying other keywords won't help.
+                if isinstance(search_err, (ApifyAuthError, ApifyConfigError)):
+                    _raise_tool_error(search_err)
+                    raise
+                continue
+
             last_run_id = result.get("run_id") or last_run_id
             last_dataset_id = result.get("dataset_id") or last_dataset_id
             last_crawled_at = result.get("crawled_at") or last_crawled_at
@@ -408,12 +453,22 @@ async def search_facebook(
                 except Exception as save_err:
                     logger.error(f"MCP search_facebook memory upsert failed for query='{q}': {save_err}")
 
+        if not search_results and failed_queries and len(failed_queries) == len(queries):
+            raise_tool_error(
+                RuntimeError(
+                    f"search_facebook failed for all {len(queries)} keyword(s). "
+                    f"First error: {failed_queries[0].get('error')}"
+                )
+            )
+
         logger.info(
             f"MCP search_facebook queries={len(queries)} merged={len(search_results)} "
+            f"failed={len(failed_queries)} skipped={len(skipped_queries)} "
             f"run_id={last_run_id} saved={total_saved} updated={total_updated}"
         )
         return SearchResponse(
             query=query_label,
+            queries=queries,
             search_type=search_type,
             results_count=len(search_results),
             results=search_results,
@@ -422,6 +477,8 @@ async def search_facebook(
             dataset_id=last_dataset_id,
             saved_count=total_saved,
             updated_count=total_updated,
+            skipped_queries=skipped_queries,
+            failed_queries=failed_queries,
         )
     except Exception as e:
         logger.error(f"MCP search_facebook failed: {e}")
