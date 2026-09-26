@@ -166,7 +166,11 @@ async def check_apify_status() -> dict:
     Verify APIFY_API_TOKEN is configured and accepted by Apify.
     Call this first when crawl/search tools return errors or unexpected empty results.
     Does not print the token value.
-    """
+    
+
+        Capabilities: social.check_apify_status
+Outputs: success
+        """
     logger.info("MCP: Checking Apify connection status")
     try:
         return await crawler.verify_connection()
@@ -193,7 +197,11 @@ async def crawl_facebook_profile(
     Crawl recent posts from a Facebook profile or page.
     Returns posts with content, reactions breakdown, comments count, and shares count.
     Fails with a clear error if APIFY_API_TOKEN is missing or invalid (does not return empty results).
-    """
+    
+
+        Capabilities: social.crawl_facebook_profile
+Outputs: success
+        """
     logger.info(f"MCP: Crawling profile {url} (limit={limit})")
     
     try:
@@ -242,7 +250,11 @@ async def crawl_facebook_group(
     Crawl posts from a Facebook Group.
     Returns posts sorted by the specified view option.
     Fails with a clear error if APIFY_API_TOKEN is missing or invalid.
-    """
+    
+
+        Capabilities: social.crawl_facebook_group
+Outputs: success
+        """
     logger.info(f"MCP: Crawling group {url} (limit={limit})")
        
     try:
@@ -333,7 +345,11 @@ async def search_facebook(
 
     By default, results are kept in process short-term memory so workflow stage-2
     `get_posts` can retrieve them without MongoDB. `get_posts` does NOT call Apify.
-    """
+    
+
+        Capabilities: social.search_facebook
+Outputs: success
+        """
     # Use Any (not Union[str, List[str]]) so FastMCP/Pydantic does not reject list
     # inputs when the published registry schema still says type=string.
     all_queries = _normalize_search_queries(query)
@@ -502,7 +518,11 @@ async def crawl_facebook_comments(
     Crawl comments from one or multiple Facebook posts.
     Returns comments with author info, content, likes, and threading information.
     Fails with a clear error if APIFY_API_TOKEN is missing or invalid.
-    """
+    
+
+        Capabilities: social.crawl_facebook_comments
+Outputs: success
+        """
     logger.info(f"MCP: Crawling comments from {len(post_urls)} post(s)")
     
     try:
@@ -599,7 +619,11 @@ async def save_posts(
     If the same posts were already stored by search_facebook / get_posts earlier
     in this process, saved_count will be 0 and updated_count will be > 0 — that
     is success, not an empty save. Check persisted_count (= saved + updated).
-    """
+    
+
+        Capabilities: social.save_posts
+Outputs: success
+        """
     logger.info(f"MCP: Saving {len(posts)} posts to short-term memory")
     
     try:
@@ -700,7 +724,11 @@ async def get_posts(
     Important: this tool does NOT crawl Facebook. Stage-1 `search_facebook` /
     crawl tools write into process memory by default; then this tool reads them.
     MongoDB is not required.
-    """
+    
+
+        Capabilities: social.get_posts
+Outputs: success
+        """
     logger.info(f"MCP: Getting posts (limit={limit}, sentiment={sentiment}, page={page_name})")
 
     # Prefer explicit upstream binding from search_facebook workflows.
