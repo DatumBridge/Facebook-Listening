@@ -43,6 +43,7 @@ from domain.processor.llm_processor import llm_processor
 from core.exceptions import ApifyAuthError, ApifyConfigError
 from core.mcp_errors import raise_tool_error
 from core.post_store import list_stored_posts, memory_post_store, search_result_to_post_doc, upsert_posts
+from app.capability_bind import bind_declared_capabilities
 
 
 # Initialize MCP Server
@@ -842,6 +843,9 @@ Outputs: success
 # ============== HTTP App for SSE mode ==============
 
 # Create ASGI app for HTTP/SSE transport
+
+bind_declared_capabilities(mcp)
+
 http_app = mcp.http_app()
 
 
