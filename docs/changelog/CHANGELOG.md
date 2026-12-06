@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-05
+
+### Changed
+
+- **FastMCP 3.2.0.** Runtime pin is `fastmcp>=3.2.0,<4`. That closes the Windows `fastmcp install` command injection and the OAuth proxy consent gap, and drops `diskcache` (pickle cache, no patched release). Rebuild the image.
+
 ## 2026-07-16
 
 ### Fixed

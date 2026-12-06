@@ -23,7 +23,7 @@ urllib3>=2.1.0
 # Social Listening & Analysis
 duckduckgo_search
 textblob>=0.17.1
-fastmcp>=0.1.0
+fastmcp>=3.2.0,<4
 python-dotenv>=1.2.0
 
 # LangGraph & LangChain (for AI Agents)

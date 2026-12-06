@@ -2,7 +2,7 @@
 # Minimal requirements for running the Social Listening MCP Server
 
 # Core MCP Framework
-fastmcp>=0.1.0
+fastmcp>=3.2.0,<4
 
 # Web Server
 uvicorn[standard]>=0.24.0
